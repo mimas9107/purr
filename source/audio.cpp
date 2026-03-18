@@ -122,10 +122,19 @@ static float snr_smoothing = 0.1f;
 static float audio_gain = 1.0f;  // Default: no gain (1.0 = 100%)
 static bool use_audio_gain = false;
 
+#include <mutex>
+#include <atomic>
+
 // Voice client settings (for sending audio to server after wake)
 static bool use_voice_client = false;
 static int record_after_wake_sec = 3;
 static bool voice_client_triggered = false;
+static int ws_chunk_size = 8192;
+static int ws_wait_us = 20000;
+
+// WebSocket mutex for thread safety (protects g_ws_* globals)
+static std::mutex g_ws_mutex;
+static std::atomic<bool> g_ws_busy{false};
 
 // libalsa state
 static snd_pcm_t *capture_handle;
@@ -301,6 +310,8 @@ static int ws_protocol_callback(struct lws *wsi, enum lws_callback_reasons reaso
             }
             g_ws_data = NULL;
             g_ws_wsi = NULL;
+            g_ws_connected = false;
+            g_ws_busy.store(false);
             break;
             
         case LWS_CALLBACK_CLIENT_RECEIVE_PONG:
@@ -320,9 +331,9 @@ static int ws_protocol_callback(struct lws *wsi, enum lws_callback_reasons reaso
         case LWS_CALLBACK_CLIENT_WRITEABLE:
             if (data && data->write_pending && data->audio_data && data->audio_sent < data->audio_size) {
                 size_t to_send = data->audio_size - data->audio_sent;
-                if (to_send > 8192) to_send = 8192;
+                if (to_send > ws_chunk_size) to_send = ws_chunk_size;
                 
-                unsigned char buf[LWS_PRE + 8192];
+                static unsigned char buf[65536 + LWS_PRE];
                 memcpy(buf + LWS_PRE, data->audio_data + data->audio_sent, to_send);
                 
                 static int chunk_idx = 0;
@@ -469,7 +480,34 @@ static int send_audio_to_server(uint8_t* audio_data, size_t audio_size, float co
         return -1;
     }
     
+    // Skip if another WebSocket operation is in progress and not connected
+    if (g_ws_busy.load() && !g_ws_connected) {
+        printf("[WebSocket] Skipping - another operation in progress and not connected\n");
+        return -1;
+    }
+    
+    if (g_ws_busy.load()) {
+        printf("[WebSocket] Skipping - another WebSocket operation in progress\n");
+        return -1;
+    }
+    
+    // Mark as busy
+    g_ws_busy.store(true);
+    
+    // Lock mutex for the entire operation
+    g_ws_mutex.lock();
+    
     if (ensure_ws_connection() != 0) {
+        g_ws_busy.store(false);
+        g_ws_mutex.unlock();
+        return -1;
+    }
+    
+    if (!g_ws_wsi || !g_ws_data) {
+        printf("[WebSocket] ERROR: Connection not ready (wsi=%p, data=%p)\n", 
+               (void*)g_ws_wsi, (void*)g_ws_data);
+        g_ws_busy.store(false);
+        g_ws_mutex.unlock();
         return -1;
     }
     
@@ -486,6 +524,25 @@ static int send_audio_to_server(uint8_t* audio_data, size_t audio_size, float co
     
     service_ws(100);
     
+    if (!g_ws_wsi || !g_ws_data || !g_ws_data->connected) {
+        printf("[WebSocket] Connection lost during setup, reconnecting...\n");
+        if (ensure_ws_connection() != 0) {
+            g_ws_busy.store(false);
+            g_ws_mutex.unlock();
+            return -1;
+        }
+        if (!g_ws_wsi || !g_ws_data) {
+            printf("[WebSocket] ERROR: Still no connection after retry\n");
+            g_ws_busy.store(false);
+            g_ws_mutex.unlock();
+            return -1;
+        }
+        g_ws_data->audio_data = audio_data;
+        g_ws_data->audio_size = audio_size;
+        g_ws_data->write_pending = true;
+        g_ws_data->audio_sent = 0;
+    }
+    
     int total_samples = audio_size / 2;
     char start_msg[512];
     int len = snprintf(start_msg, sizeof(start_msg),
@@ -499,17 +556,30 @@ static int send_audio_to_server(uint8_t* audio_data, size_t audio_size, float co
     lws_write(g_ws_wsi, &buf[LWS_PRE], len, LWS_WRITE_TEXT);
     
     service_ws(50);
+    
+    if (!g_ws_wsi) {
+        printf("[WebSocket] ERROR: Lost wsi before writable callback\n");
+        g_ws_busy.store(false);
+        g_ws_mutex.unlock();
+        return -1;
+    }
     lws_callback_on_writable(g_ws_wsi);
     
     int wait_count = 0;
     while (wait_count < 500 && g_ws_data && g_ws_data->audio_sent < g_ws_data->audio_size) {
+        if (!g_ws_wsi || !g_ws_data) {
+            printf("[WebSocket] Connection lost during send\n");
+            g_ws_busy.store(false);
+            g_ws_mutex.unlock();
+            return -1;
+        }
         service_ws(10);
         
         if (g_ws_data->write_pending && g_ws_wsi) {
             lws_callback_on_writable(g_ws_wsi);
         }
         
-        usleep(20000);
+        usleep(ws_wait_us);
         wait_count++;
     }
     
@@ -522,7 +592,13 @@ static int send_audio_to_server(uint8_t* audio_data, size_t audio_size, float co
     
     wait_count = 0;
     bool got_response = false;
-    while (wait_count < 400) {
+    while (wait_count < 100) {  // 5 seconds max wait for response (100 * 50ms)
+        if (!g_ws_wsi) {
+            printf("[WebSocket] Connection closed during wait\n");
+            g_ws_busy.store(false);
+            g_ws_mutex.unlock();
+            return -1;
+        }
         service_ws(50);
         
         if (g_ws_data && g_ws_data->rx_len > 0) {
@@ -537,9 +613,11 @@ static int send_audio_to_server(uint8_t* audio_data, size_t audio_size, float co
     }
     
     if (!got_response) {
-        printf("[WebSocket] No response received\n");
+        printf("[WebSocket] Response timeout, continuing...\n");
     }
     
+    g_ws_busy.store(false);
+    g_ws_mutex.unlock();
     return got_response ? 0 : -1;
 }
 
@@ -864,6 +942,8 @@ int main(int argc, char **argv)
         printf("Voice client options:\n");
         printf("  --voice-client     Enable voice client (send audio to server after wake)\n");
         printf("  --record-duration <sec> Recording duration after wake (default: 3 seconds)\n");
+        printf("  --chunk-size <bytes> WebSocket chunk size (default: 8192, range: 4096-65536)\n");
+        printf("  --ws-wait <us>      Wait time in service loop (default: 20000, try: 1000-10000)\n");
         printf("\n");
         printf("Example:\n");
         printf("  %s plughw:1,7 --wake-label heymiaomiao --wake-threshold 0.85\n", argv[0]);
@@ -931,6 +1011,14 @@ int main(int argc, char **argv)
         else if (strcmp(argv[ix], "--record-duration") == 0 && ix + 1 < argc) {
             record_after_wake_sec = atoi(argv[++ix]);
             printf("Record duration after wake: %d seconds\n", record_after_wake_sec);
+        }
+        else if (strcmp(argv[ix], "--chunk-size") == 0 && ix + 1 < argc) {
+            ws_chunk_size = atoi(argv[++ix]);
+            printf("WebSocket chunk size: %d bytes\n", ws_chunk_size);
+        }
+        else if (strcmp(argv[ix], "--ws-wait") == 0 && ix + 1 < argc) {
+            ws_wait_us = atoi(argv[++ix]);
+            printf("WebSocket wait time: %d us\n", ws_wait_us);
         }
     }
 
