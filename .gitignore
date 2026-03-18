@@ -18,3 +18,13 @@ convert-savedmodel/saved_model/
 debug.bmp
 .DS_Store
 *.avi
+
+# Project specific
+audio
+config.json
+voice_client.py
+wakewords.sh
+test*.wav
+build.sh
+README.txt
+CMakeLists.txt
