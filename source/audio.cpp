@@ -258,7 +258,7 @@ int init_alsa(bool debug = false) {
 struct ws_callback_data {
     bool connected;
     bool handshake_done;
-    char rx_buffer[4096];
+    char rx_buffer[8192];
     int rx_len;
     uint8_t *audio_data;
     size_t audio_size;
@@ -270,6 +270,9 @@ struct ws_callback_data {
  * Global pointer for WebSocket callback data
  */
 static struct ws_callback_data *g_ws_data = NULL;
+static struct lws_context *g_ws_context = NULL;
+static struct lws *g_ws_wsi = NULL;
+static bool g_ws_connected = false;
 
 /**
  * WebSocket callback function for handling connection events
@@ -277,26 +280,15 @@ static struct ws_callback_data *g_ws_data = NULL;
 static int ws_protocol_callback(struct lws *wsi, enum lws_callback_reasons reason,
                                void *user, void *in, size_t len) {
     struct ws_callback_data *data = (struct ws_callback_data *)user;
-    
-    // Debug: log all callback reasons
-    printf("[WebSocket] Callback: reason=%d, user=%p\n", reason, user);
-    
-    // Store data pointer in global for first-time setup
-    if (data && !g_ws_data) {
-        g_ws_data = data;
-        printf("[WebSocket] Global pointer set: %p\n", (void*)g_ws_data);
-    }
-    
-    // Use global if user is null
-    if (!data) data = g_ws_data;
-    
-    // Debug: log data pointer being used
-    printf("[WebSocket] Using data pointer: %p\n", (void*)data);
-    
     switch (reason) {
         case LWS_CALLBACK_CLIENT_ESTABLISHED:
-            printf("[WebSocket] Server connection established\n");
-            if (data) data->connected = true;
+            printf("[WebSocket] Connected to server\n");
+            if (data) {
+                data->connected = true;
+                g_ws_data = data;
+            }
+            g_ws_wsi = wsi;
+            g_ws_connected = true;
             break;
             
         case LWS_CALLBACK_CLOSED:
@@ -304,12 +296,20 @@ static int ws_protocol_callback(struct lws *wsi, enum lws_callback_reasons reaso
             if (data) {
                 data->connected = false;
                 data->handshake_done = false;
+                data->write_pending = false;
+                data->audio_data = nullptr;
             }
+            g_ws_data = NULL;
+            g_ws_wsi = NULL;
+            break;
+            
+        case LWS_CALLBACK_CLIENT_RECEIVE_PONG:
+            printf("[WebSocket] Pong received\n");
             break;
             
         case LWS_CALLBACK_CLIENT_RECEIVE:
             if (data && in && len > 0) {
-                int copy_len = len < 4095 ? len : 4095;
+                int copy_len = len < 8191 ? len : 8191;
                 memcpy(data->rx_buffer, in, copy_len);
                 data->rx_buffer[copy_len] = '\0';
                 data->rx_len = copy_len;
@@ -318,38 +318,34 @@ static int ws_protocol_callback(struct lws *wsi, enum lws_callback_reasons reaso
             break;
             
         case LWS_CALLBACK_CLIENT_WRITEABLE:
-            printf("[WebSocket] WRITEABLE callback: data=%p, pending=%d, audio_data=%p\n",
-                   (void*)data, data ? data->write_pending : -1, 
-                   data ? (void*)data->audio_data : nullptr);
             if (data && data->write_pending && data->audio_data && data->audio_sent < data->audio_size) {
                 size_t to_send = data->audio_size - data->audio_sent;
-                if (to_send > 4096) to_send = 4096;
+                if (to_send > 8192) to_send = 8192;
                 
-                unsigned char buf[LWS_PRE + 4096];
+                unsigned char buf[LWS_PRE + 8192];
                 memcpy(buf + LWS_PRE, data->audio_data + data->audio_sent, to_send);
                 
-                printf("[WebSocket] About to send %zu bytes binary\n", to_send);
+                static int chunk_idx = 0;
+                time_t now = time(NULL);
+                struct tm *t = localtime(&now);
+                printf("[WebSocket][%02d:%02d:%02d] #%03d: %zu/%zu bytes\n",
+                       t->tm_hour, t->tm_min, t->tm_sec,
+                       chunk_idx++, data->audio_sent, data->audio_size);
                 
                 int n = lws_write(wsi, buf + LWS_PRE, to_send, LWS_WRITE_BINARY);
                 
-                printf("[WebSocket] lws_write returned %d\n", n);
-                
                 if (n > 0) {
                     data->audio_sent += n;
-                    printf("[WebSocket] Sent %d bytes (total %zu/%zu)\n", 
-                           n, data->audio_sent, data->audio_size);
                 }
                 
                 if (data->audio_sent >= data->audio_size) {
                     data->write_pending = false;
-                    printf("[WebSocket] All audio sent!\n");
+                    printf("[WebSocket][%02d:%02d:%02d] All audio sent! (%zu bytes in %d chunks)\n",
+                           t->tm_hour, t->tm_min, t->tm_sec,
+                           data->audio_size, chunk_idx);
+                    chunk_idx = 0;
                 }
             }
-            break;
-            
-        case LWS_CALLBACK_WSI_DESTROY:
-            printf("[WebSocket] WSI destroy\n");
-            if (data) data->connected = false;
             break;
             
         default:
@@ -369,41 +365,42 @@ static struct lws_protocols ws_protocols[] = {
 };
 
 /**
- * Send audio to ESP-MIAO server via WebSocket using libwebsockets (C library)
+ * Check and reconnect WebSocket if needed
  */
-static int send_audio_to_server(uint8_t* audio_data, size_t audio_size, float confidence) {
-    printf("[WebSocket] send_audio_to_server called: data=%p, size=%zu, confidence=%.2f\n", 
-           (void*)audio_data, audio_size, confidence);
-    fflush(stdout);
-    
-    if (!audio_data || audio_size == 0) {
-        printf("[WebSocket] ERROR: audio_data is NULL or size is 0!\n");
-        return -1;
+static int ensure_ws_connection(void) {
+    if (g_ws_context && g_ws_wsi && g_ws_connected && g_ws_data && g_ws_data->connected) {
+        return 0;
     }
     
-    struct lws_context *context;
-    struct lws_context_creation_info info;
-    struct lws_client_connect_info ccinfo;
-    struct lws *wsi;
-    int total_samples = audio_size / 2;
-    struct ws_callback_data callback_data;
+    if (g_ws_context) {
+        lws_context_destroy(g_ws_context);
+        g_ws_context = NULL;
+        g_ws_wsi = NULL;
+        g_ws_connected = false;
+    }
     
+    time_t now = time(NULL);
+    struct tm *t = localtime(&now);
+    printf("[WebSocket][%02d:%02d:%02d] Creating new connection...\n",
+           t->tm_hour, t->tm_min, t->tm_sec);
+    
+    g_ws_data = NULL;
+    
+    struct lws_context_creation_info info;
     memset(&info, 0, sizeof(info));
     info.port = CONTEXT_PORT_NO_LISTEN;
     info.options = LWS_SERVER_OPTION_VALIDATE_UTF8;
     info.protocols = ws_protocols;
     
-    context = lws_create_context(&info);
-    if (!context) {
+    g_ws_context = lws_create_context(&info);
+    if (!g_ws_context) {
         printf("[WebSocket] Context creation failed\n");
         return -1;
     }
     
-    printf("[WebSocket] Context created, connecting to ws://192.168.1.16:8000/ws/laptop_01\n");
-    
-    // Setup connection info - DON'T set userdata, use protocol allocation
+    struct lws_client_connect_info ccinfo;
     memset(&ccinfo, 0, sizeof(ccinfo));
-    ccinfo.context = context;
+    ccinfo.context = g_ws_context;
     ccinfo.address = "192.168.1.16";
     ccinfo.port = 8000;
     ccinfo.path = "/ws/laptop_01";
@@ -411,45 +408,75 @@ static int send_audio_to_server(uint8_t* audio_data, size_t audio_size, float co
     ccinfo.origin = "192.168.1.16:8000";
     ccinfo.protocol = "esp-miao-protocol";
     
-    wsi = lws_client_connect_via_info(&ccinfo);
-    if (!wsi) {
+    g_ws_wsi = lws_client_connect_via_info(&ccinfo);
+    if (!g_ws_wsi) {
         printf("[WebSocket] Connection failed\n");
-        lws_context_destroy(context);
+        lws_context_destroy(g_ws_context);
+        g_ws_context = NULL;
         return -1;
     }
     
     printf("[WebSocket] Connection initiated, waiting for establishment...\n");
     
-    // Wait for connection to be established via callback
     int wait_count = 0;
     while (wait_count < 100) {
-        lws_service(context, 50);
-        
-        if (wait_count % 10 == 0) {
-            printf("[WebSocket] Wait loop %d: g_ws_data=%p, connected=%d\n", 
-                   wait_count, (void*)g_ws_data, g_ws_data ? g_ws_data->connected : -1);
-        }
+        lws_service(g_ws_context, 50);
         
         if (g_ws_data && g_ws_data->connected) {
-            break;
+            g_ws_connected = true;
+            printf("[WebSocket] Connected!\n");
+            return 0;
         }
         
         usleep(50000);
         wait_count++;
     }
     
-    if (!g_ws_data || !g_ws_data->connected) {
-        printf("[WebSocket] Connection timeout - g_ws_data=%p, connected=%d\n", 
-               (void*)g_ws_data, g_ws_data ? g_ws_data->connected : -1);
-        lws_context_destroy(context);
+    printf("[WebSocket] Connection timeout!\n");
+    lws_context_destroy(g_ws_context);
+    g_ws_context = NULL;
+    g_ws_wsi = NULL;
+    return -1;
+}
+
+/**
+ * Service the WebSocket connection
+ */
+static void service_ws(int timeout_ms) {
+    if (g_ws_context) {
+        lws_service(g_ws_context, timeout_ms);
+    }
+}
+
+/**
+ * Cleanup persistent WebSocket connection
+ */
+static void cleanup_ws_connection(void) {
+    if (g_ws_context) {
+        lws_context_destroy(g_ws_context);
+        g_ws_context = NULL;
+        g_ws_wsi = NULL;
+        g_ws_connected = false;
+    }
+}
+
+/**
+ * Send audio to ESP-MIAO server via WebSocket using persistent connection
+ */
+static int send_audio_to_server(uint8_t* audio_data, size_t audio_size, float confidence) {
+    if (!audio_data || audio_size == 0) {
+        printf("[WebSocket] ERROR: audio_data is NULL or size is 0!\n");
         return -1;
     }
     
-    printf("[WebSocket] Connected (callback confirmed), sending data...\n");
-    fflush(stdout);
+    if (ensure_ws_connection() != 0) {
+        return -1;
+    }
     
-    // Set up audio data in global
-    printf("[WebSocket] Setting up audio: data=%p, size=%zu\n", (void*)audio_data, audio_size);
+    time_t now = time(NULL);
+    struct tm *t = localtime(&now);
+    printf("[WebSocket][%02d:%02d:%02d] Sending %zu bytes...\n",
+           t->tm_hour, t->tm_min, t->tm_sec, audio_size);
     fflush(stdout);
     
     g_ws_data->audio_data = audio_data;
@@ -457,90 +484,67 @@ static int send_audio_to_server(uint8_t* audio_data, size_t audio_size, float co
     g_ws_data->write_pending = true;
     g_ws_data->audio_sent = 0;
     
-    printf("[WebSocket] After setup, calling lws_service\n");
-    fflush(stdout);
+    service_ws(100);
     
-    // Give a small delay to ensure connection is stable
-    usleep(100000);
-    lws_service(context, 50);
-    
-    printf("[WebSocket] After first lws_service, sending audio_start\n");
-    fflush(stdout);
-    
-    // Send audio_start message
+    int total_samples = audio_size / 2;
     char start_msg[512];
     int len = snprintf(start_msg, sizeof(start_msg),
-        "{\"type\":\"audio_start\",\"device_id\":\"laptop_01\",\"timestamp\":0,"
+        "{\"type\":\"audio_start\",\"device_id\":\"laptop_01\",\"timestamp\":%ld,"
         "\"payload\":{\"audio_format\":\"pcm_16k_16bit\",\"transfer_mode\":\"binary\","
         "\"total_samples\":%d,\"confidence\":%.2f}}",
-        total_samples, confidence);
+        (long)now * 1000, total_samples, confidence);
     
     unsigned char buf[LWS_PRE + 512];
     memcpy(&buf[LWS_PRE], start_msg, len);
-    int n = lws_write(wsi, &buf[LWS_PRE], len, LWS_WRITE_TEXT);
-    printf("[WebSocket] Sent audio_start (%d bytes)\n", n);
-    fflush(stdout);
+    lws_write(g_ws_wsi, &buf[LWS_PRE], len, LWS_WRITE_TEXT);
     
-    printf("[WebSocket] After sending audio_start, requesting writable\n");
-    fflush(stdout);
+    service_ws(50);
+    lws_callback_on_writable(g_ws_wsi);
     
-    // Small delay then request writable
-    usleep(50000);
-    lws_callback_on_writable(wsi);
-    lws_service(context, 50);
-    
-    // Now send binary using callback mechanism
-    printf("[WebSocket] Requesting writable and sending %zu bytes of audio...\n", audio_size);
-    fflush(stdout);
-    
-    // Keep servicing until all audio is sent or timeout
-    wait_count = 0;
+    int wait_count = 0;
     while (wait_count < 500 && g_ws_data && g_ws_data->audio_sent < g_ws_data->audio_size) {
-        lws_service(context, 10);
+        service_ws(10);
         
-        if (wait_count % 50 == 0) {
-            printf("[WebSocket] Loop %d: sent=%zu/%zu, pending=%d\n", 
-                   wait_count, g_ws_data->audio_sent, g_ws_data->audio_size, g_ws_data->write_pending);
-            fflush(stdout);
-        }
-        
-        // Request write callback if not pending
-        if (g_ws_data->write_pending && lws_callback_on_writable(wsi) >= 0) {
-            // callback requested
+        if (g_ws_data->write_pending && g_ws_wsi) {
+            lws_callback_on_writable(g_ws_wsi);
         }
         
         usleep(20000);
         wait_count++;
     }
     
-    printf("[WebSocket] Sent %zu bytes of audio (expected %zu)\n", g_ws_data ? g_ws_data->audio_sent : 0, audio_size);
+    time_t now3 = time(NULL);
+    struct tm *t3 = localtime(&now3);
+    printf("[WebSocket][%02d:%02d:%02d] Sent %zu bytes\n",
+           t3->tm_hour, t3->tm_min, t3->tm_sec,
+           g_ws_data ? g_ws_data->audio_sent : 0);
     fflush(stdout);
     
-    // Wait for response
-    printf("[WebSocket] Waiting for server response...\n");
-    fflush(stdout);
     wait_count = 0;
     bool got_response = false;
     while (wait_count < 400) {
-        lws_service(context, 50);
+        service_ws(50);
         
         if (g_ws_data && g_ws_data->rx_len > 0) {
-            printf("[WebSocket] Got response: %s\n", g_ws_data->rx_buffer);
+            printf("[WebSocket] Response: %s\n", g_ws_data->rx_buffer);
             g_ws_data->rx_len = 0;
             got_response = true;
+            break;
         }
         
         usleep(50000);
         wait_count++;
     }
     
-    printf("[WebSocket] Done (response=%d)\n", got_response);
-    g_ws_data = NULL;
-    lws_context_destroy(context);
+    if (!got_response) {
+        printf("[WebSocket] No response received\n");
+    }
+    
     return got_response ? 0 : -1;
 }
 
 void close_alsa(int signum) {
+    cleanup_ws_connection();
     deinit_fft_vad();
     snd_pcm_drop(capture_handle);
     snd_pcm_close(capture_handle);
