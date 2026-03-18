@@ -1,49 +1,49 @@
-# Changelog
+# 變更日誌
 
-All notable changes to this project will be documented in this file.
+本專案的所有重要變更都會記錄在此文件中。
 
 ## [1.0.0] - 2026-03-18
 
-### Added
-- Wake word detection for "heymiaomiao" using Edge Impulse model
-- SNR-based Voice Activity Detection (VAD) for robust audio capture at distance
-- Audio gain control (default: 1.5x)
-- WebSocket client using libwebsockets (C library) for sending audio to ESP-MIAO server
-- Binary audio streaming (PCM 16kHz 16-bit mono) to server
-- Support for recording 3 seconds of audio after wake word detection
-- Server-side STT processing via Faster Whisper
-- MQTT command dispatching based on ASR results
+### 新增功能
+- 使用 Edge Impulse 模型進行「heymiaomiao」喚醒詞偵測
+- 基於 SNR 的語音活動偵測 (VAD)，支援遠距離音訊擷取
+- 音訊增益控制（預設：1.5 倍）
+- 使用 libwebsockets（C 語言庫）作為 WebSocket 客戶端，將音訊傳送至 ESP-MIAO 伺服器
+- 二進制音訊串流（PCM 16kHz 16 位元單聲道）傳送至伺服器
+- 支援在喚醒詞偵測後錄製 3 秒音訊
+- 伺服器端透過 Faster Whisper 進行語音轉文字處理
+- 根據語音辨識結果透過 MQTT 發送指令
 
-### Technical Details
-- Audio device: plughw:1,7 (DMIC16kHz) - provides exact 16kHz sample rate
-- WebSocket protocol: Binary transfer mode to ws://192.168.1.16:8000/ws/laptop_01
-- Audio format: PCM 16-bit signed integer, 16kHz sample rate, mono
-- Connection flow: 
-  1. Client connects to WebSocket server
-  2. Server sends time_sync message
-  3. Client sends audio_start message with audio metadata
-  4. Client streams binary audio data
-  5. Server processes with Faster Whisper
-  6. Server returns action response (relay_set, etc.)
+### 技術細節
+- 音訊裝置：plughw:1,7 (DMIC16kHz) — 提供精確的 16kHz 取樣率
+- WebSocket 通訊協定：二進制傳輸模式，目標為 ws://192.168.1.16:8000/ws/laptop_01
+- 音訊格式：PCM 16 位元帶符號整數、16kHz 取樣率、單聲道
+- 連線流程：
+  1. 客戶端連線至 WebSocket 伺服器
+  2. 伺服器傳送 time_sync 訊息
+  3. 客戶端傳送 audio_start 訊息包含音訊元資料
+  4. 客戶端串流二進制音訊資料
+  5. 伺服器使用 Faster Whisper 處理
+  6. 伺服器回傳動作回應（如 relay_set）
 
-### VAD Implementation History
-- RMS-only: Basic threshold detection
-- FFT-based: Failed due to robot noise in voice band (300-3400Hz)
-- SNR-based: Best for distance - works reliably at 3m+
+### VAD 實作演進
+- RMS 僅用：基本門檻偵測
+- FFT 基礎：失敗 — 機器噪音位於語音頻段 (300-3400Hz) 內
+- SNR 基礎：最適合遠距離 — 在 3 公尺處可正常運作
 
-### Files
-- `source/audio.cpp`: Main application with wake word, VAD, WebSocket client
-- `config.json`: Server URL and device configuration
-- `voice_client.py`: Python reference implementation
-- `wakewords.sh`: Launch script
-- `Makefile`: Build system with libwebsockets support
+### 相關檔案
+- `source/audio.cpp`：主程式，包含喚醒詞偵測、VAD、WebSocket 客戶端
+- `config.json`：伺服器網址與裝置設定
+- `voice_client.py`：Python 參考實作
+- `wakewords.sh`：啟動腳本
+- `Makefile`：建置系統，已加入 libwebsockets 支援
 
-### Known Issues
-- Previous binary transfer used incorrect WebSocket opcode (LWS_WRITE_TEXT instead of LWS_WRITE_BINARY)
-- This caused "invalid opcode 11" errors from server
-- Fixed by using LWS_WRITE_BINARY for audio data frames
+### 已知問題
+- 之前的二進制傳輸使用了錯誤的 WebSocket 操作碼（使用 LWS_WRITE_TEXT 而非 LWS_WRITE_BINARY）
+- 這導致伺服器出現「invalid opcode 11」錯誤
+- 已修復：音訊資料框架改用 LWS_WRITE_BINARY
 
-### Dependencies
-- libwebsockets-dev (C library, NOT libwebsocketpp)
-- ALSA development libraries (libasound2-dev)
-- Edge Impulse SDK (included as submodule)
+### 開發依賴
+- libwebsockets-dev（C 語言庫，非 libwebsocketpp）
+- ALSA 開發庫（libasound2-dev）
+- Edge Impulse SDK（以子模組方式包含）

@@ -1,106 +1,105 @@
-# ESP-MIAO Laptop Voice Client
+# ESP-MIAO 筆電語音客戶端
 
-A standalone wake word detection and voice command system for Linux that streams audio to an ESP-MIAO server for speech-to-text processing.
+一個獨立的喚醒詞偵測與語音指令系統，專為 Linux 設計，可將音訊傳送到 ESP-MIAO 伺服器進行語音轉文字處理。
 
-## Features
+## 功能特色
 
-- **Wake Word Detection**: Detects "heymiaomiao" using Edge Impulse ML model
-- **VAD (Voice Activity Detection)**: SNR-based detection works reliably at 3m+ distance
-- **WebSocket Streaming**: Sends PCM audio to ESP-MIAO server via binary WebSocket
-- **Command Execution**: Server processes speech and executes commands via MQTT
+- **喚醒詞偵測**：使用 Edge Impulse 機器學習模型偵測「heymiaomiao」
+- **語音活動偵測 (VAD)**：基於 SNR 的偵測方式，可在 3 公尺以上的距離可靠運作
+- ** WebSocket 串流**：透過二進制 WebSocket 將 PCM 音訊傳送至 ESP-MIAO 伺服器
+- **指令執行**：伺服器處理語音並透過 MQTT 執行指令
 
-## Architecture
+## 系統架構
 
 ```
 ┌─────────────────┐    WebSocket     ┌─────────────────┐    MQTT     ┌─────────┐
-│  Laptop Client  │ ──────────────>  │  ESP-MIAO RPi4 │ ──────────> │  Home   │
-│  (this app)    │   binary audio   │   (Faster      │   commands  │  Auto   │
-│                │ <──────────────  │    Whisper)    │             │         │
-└─────────────────┘   JSON action   └─────────────────┘             └─────────┘
+│  筆電客戶端     │ ──────────────>  │  ESP-MIAO RPi4 │ ──────────> │  智慧   │
+│  (本程式)      │   二進制音訊     │   (Faster      │   指令     │  家庭   │
+│                │ <──────────────  │    Whisper)    │            │  裝置   │
+└─────────────────┘   JSON 動作回應  └─────────────────┘            └─────────┘
 ```
 
-## Requirements
+## 環境需求
 
-- Linux (tested on x86_64 Debian)
-- ALSA development libraries: `sudo apt install libasound2-dev`
-- libwebsockets (C library, NOT C++): `sudo apt install libwebsockets-dev`
-- ESP-MIAO server running at `ws://192.168.1.16:8000/ws/laptop_01`
+- Linux（已於 x86_64 Debian 測試）
+- ALSA 開發庫：`sudo apt install libasound2-dev`
+- libwebsockets（C 語言庫，非 C++）：`sudo apt install libwebsockets-dev`
+- ESP-MIAO 伺服器需運行於 `ws://192.168.1.16:8000/ws/laptop_01`
 
-## Build
+## 編譯建置
 
 ```bash
-# Clean and build
+# 清除並重新編譯
 make APP_AUDIO=1 clean
 make APP_AUDIO=1 -j4
 
-# Binary will be at: build/audio
+# 執行檔位置：build/audio
 ```
 
-## Usage
+## 使用方式
 
 ```bash
-# Run with default settings
+# 使用預設設定執行
 ./build/audio plughw:1,7
 
-# Run with voice client enabled
+# 啟用語音客戶端功能
 ./build/audio plughw:1,7 --voice-client
 
-# Options
-# - plughw:1,7 = DMIC16kHz device (provides exact 16kHz sample rate)
-# - --voice-client = enable WebSocket streaming to ESP-MIAO server
+# 參數說明
+# - plughw:1,7 = DMIC16kHz 裝置（提供精確的 16kHz 取樣率）
+# - --voice-client = 啟用 WebSocket 傳送到 ESP-MIAO 伺服器
 ```
 
-## Configuration
+## 設定檔
 
-Edit `config.json` to configure:
-- Server URL
-- Device ID
-- Recording duration
-- Audio gain
+編輯 `config.json` 來設定：
+- 伺服器網址
+- 裝置 ID
+- 錄音时长
+- 音訊增益
 
-## Audio Format
+## 音訊格式
 
-- Sample rate: 16kHz
-- Bit depth: 16-bit signed integer (PCM)
-- Channels: Mono
-- Transfer mode: Binary WebSocket
+- 取樣率：16kHz
+- 位元深度：16 位元帶符號整數（PCM）
+- 聲道：單聲道
+- 傳輸模式：二進制 WebSocket
 
-## WebSocket Protocol
+## WebSocket 通訊協定
 
-1. Client connects to `ws://192.168.1.16:8000/ws/laptop_01`
-2. Server sends `time_sync` message
-3. Client sends `audio_start` with metadata
-4. Client streams binary PCM data
-5. Server processes with Faster Whisper
-6. Server returns `action` response
+1. 客戶端連線至 `ws://192.168.1.16:8000/ws/laptop_01`
+2. 伺服器傳送 `time_sync` 訊息
+3. 客戶端傳送 `audio_start` 包含元資料
+4. 客戶端串流二進制 PCM 資料
+5. 伺服器使用 Faster Whisper 處理
+6. 伺服器回傳 `action` 動作回應
 
-## VAD Implementation
+## VAD 實作历程
 
-Multiple VAD implementations were tested:
-- **RMS-only**: Basic threshold detection
-- **FFT-based**: Failed - robot noise in voice band
-- **SNR-based** (current): Best for distance, works at 3m+
+- **RMS 僅用**：基本門檻偵測
+- **FFT 基礎**：失敗 — 機器噪音位於語音頻段內
+- **SNR 基礎**（目前使用）：最適合遠距離，在 3 公尺處可正常運作
 
-## Files
+## 檔案說明
 
-| File | Description |
-|------|-------------|
-| `source/audio.cpp` | Main application |
-| `config.json` | Configuration |
-| `voice_client.py` | Python reference |
-| `wakewords.sh` | Launch script |
-| `Makefile` | Build system |
+| 檔案 | 說明 |
+|------|------|
+| `source/audio.cpp` | 主程式 |
+| `config.json` | 設定檔 |
+| `voice_client.py` | Python 參考實作 |
+| `wakewords.sh` | 啟動腳本 |
+| `Makefile` | 編譯系統 |
 
-## Troubleshooting
+## 疑難排解
 
-### "invalid opcode 11" error
-- **Cause**: Using `LWS_WRITE_TEXT` instead of `LWS_WRITE_BINARY`
-- **Fix**: Use `LWS_WRITE_BINARY` for audio data frames
+### 出現「invalid opcode 11」錯誤
+- **原因**：使用 `LWS_WRITE_TEXT` 而非 `LWS_WRITE_BINARY`
+- **解決**：音訊資料須使用 `LWS_WRITE_BINARY`
 
-### Server not receiving audio
-- Check firewall: `sudo ufw allow 8000/tcp`
-- Verify server is running: check RPi4 logs
+### 伺服器未收到音訊
+- 檢查防火牆：`sudo ufw allow 8000/tcp`
+- 確認伺服器正在執行：檢查 RPi4 日誌
 
-### Poor VAD performance
-- Adjust SNR threshold in source code
-- Try different audio device
+### VAD 偵測效果不佳
+- 調整原始碼中的 SNR 門檻值
+- 嘗試其他音訊裝置
