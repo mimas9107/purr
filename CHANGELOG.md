@@ -2,6 +2,34 @@
 
 本專案的所有重要變更都會記錄在此文件中。
 
+## [1.2.0] - 2026-03-24
+
+### 架構變更
+- **交易模式**：從持久連接改為每次喚醒後建立新連接、傳送後立即關閉
+- **非同步傳輸**：WebSocket 傳輸在獨立執行緒中進行，不阻塞主執行緒
+- **傳輸排程**：如果前一次傳輸仍在進行中，會跳過新的傳輸（避免並發衝突）
+
+### WebSocket 穩定性改進
+- **動態緩衝區**：根據 chunk_size 動態配置傳送緩衝區
+- **每連線獨立計數器**：chunk_idx 改為結構成員，避免跨連線衝突
+- **Chunk 大小邊界檢查**：加入 4096-65536 範圍限制
+- **Mutex 保護**：所有 WebSocket 全域變數加入 mutex 保護
+- **Keep-alive 設定**：加入 ka_time/ka_interval/ka_probes 參數
+
+### 錯誤處理
+- **ALSA Overflow 復原**：WebSocket 傳輸期間可能發生 EPIPE，加入自動復原機制
+- **Silent Close**：移除多餘的連線關閉日誌，減少控制台輸出
+
+### 技術變更
+- 新增 `g_ws_thread_running` 原子變數追蹤傳輸狀態
+- 新增 `close_ws_connection()` 優雅關閉函數
+- 新增 `ensure_ws_buffer_size()` 動態緩衝區管理
+- ws_callback_data 結構新增 chunk_idx 和 chunk_size 成員
+- 使用 std::recursive_mutex 保護連線管理
+
+### 傳輸參數變更
+- 預設分塊大小：從 8192 改為 4096 bytes
+
 ## [1.1.0] - 2026-03-19
 
 ### 效能優化

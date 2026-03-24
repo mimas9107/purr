@@ -45,6 +45,8 @@
 #include <math.h>
 #include <time.h>
 #include <thread>
+#include <vector>
+#include <errno.h>
 #include "edge-impulse-sdk/classifier/ei_run_classifier.h"
 #include <alsa/asoundlib.h>
 #include "inc/freeform_output_helper.h"
@@ -129,12 +131,27 @@ static bool use_audio_gain = false;
 static bool use_voice_client = false;
 static int record_after_wake_sec = 3;
 static bool voice_client_triggered = false;
-static int ws_chunk_size = 8192;
+static int ws_chunk_size = 8192;  // Protected by g_ws_chunk_mutex
 static int ws_wait_us = 20000;
 
-// WebSocket mutex for thread safety (protects g_ws_* globals)
-static std::mutex g_ws_mutex;
-static std::atomic<bool> g_ws_busy{false};
+// WebSocket mutex for thread safety (protects g_ws_* globals and ws_chunk_size)
+static std::recursive_mutex g_ws_mutex;  // Recursive for nested calls
+static std::mutex g_ws_chunk_mutex;  // Separate mutex for ws_chunk_size
+
+// Async mode: track if a transmission is in progress
+static std::atomic<bool> g_ws_thread_running{false};
+
+// Dynamic buffer for WebSocket sends (recomputed on chunk_size change)
+static std::vector<unsigned char> g_ws_send_buf;
+static size_t g_ws_buf_chunk_size = 0;
+
+static void ensure_ws_buffer_size(size_t chunk_size) {
+    std::lock_guard<std::mutex> lock(g_ws_chunk_mutex);
+    if (g_ws_buf_chunk_size != chunk_size) {
+        g_ws_send_buf.resize(chunk_size + LWS_PRE);
+        g_ws_buf_chunk_size = chunk_size;
+    }
+}
 
 // libalsa state
 static snd_pcm_t *capture_handle;
@@ -273,6 +290,8 @@ struct ws_callback_data {
     size_t audio_size;
     size_t audio_sent;
     bool write_pending;
+    int chunk_idx;           // Per-connection chunk counter
+    size_t chunk_size;      // Chunk size for this connection
 };
 
 /**
@@ -301,17 +320,17 @@ static int ws_protocol_callback(struct lws *wsi, enum lws_callback_reasons reaso
             break;
             
         case LWS_CALLBACK_CLOSED:
-            printf("[WebSocket] Connection closed\n");
+            // Silent close to avoid flooding logs
             if (data) {
                 data->connected = false;
                 data->handshake_done = false;
                 data->write_pending = false;
                 data->audio_data = nullptr;
+                data->chunk_idx = 0;
             }
             g_ws_data = NULL;
             g_ws_wsi = NULL;
             g_ws_connected = false;
-            g_ws_busy.store(false);
             break;
             
         case LWS_CALLBACK_CLIENT_RECEIVE_PONG:
@@ -330,20 +349,26 @@ static int ws_protocol_callback(struct lws *wsi, enum lws_callback_reasons reaso
             
         case LWS_CALLBACK_CLIENT_WRITEABLE:
             if (data && data->write_pending && data->audio_data && data->audio_sent < data->audio_size) {
+                size_t chunk_size;
+                {
+                    std::lock_guard<std::mutex> lock(g_ws_chunk_mutex);
+                    chunk_size = data->chunk_size;
+                }
+                
                 size_t to_send = data->audio_size - data->audio_sent;
-                if (to_send > ws_chunk_size) to_send = ws_chunk_size;
+                if (to_send > chunk_size) to_send = chunk_size;
                 
-                static unsigned char buf[65536 + LWS_PRE];
-                memcpy(buf + LWS_PRE, data->audio_data + data->audio_sent, to_send);
+                ensure_ws_buffer_size(chunk_size);
                 
-                static int chunk_idx = 0;
+                memcpy(g_ws_send_buf.data() + LWS_PRE, data->audio_data + data->audio_sent, to_send);
+                
                 time_t now = time(NULL);
                 struct tm *t = localtime(&now);
                 printf("[WebSocket][%02d:%02d:%02d] #%03d: %zu/%zu bytes\n",
                        t->tm_hour, t->tm_min, t->tm_sec,
-                       chunk_idx++, data->audio_sent, data->audio_size);
+                       data->chunk_idx++, data->audio_sent, data->audio_size);
                 
-                int n = lws_write(wsi, buf + LWS_PRE, to_send, LWS_WRITE_BINARY);
+                int n = lws_write(wsi, g_ws_send_buf.data() + LWS_PRE, to_send, LWS_WRITE_BINARY);
                 
                 if (n > 0) {
                     data->audio_sent += n;
@@ -353,8 +378,8 @@ static int ws_protocol_callback(struct lws *wsi, enum lws_callback_reasons reaso
                     data->write_pending = false;
                     printf("[WebSocket][%02d:%02d:%02d] All audio sent! (%zu bytes in %d chunks)\n",
                            t->tm_hour, t->tm_min, t->tm_sec,
-                           data->audio_size, chunk_idx);
-                    chunk_idx = 0;
+                           data->audio_size, data->chunk_idx);
+                    data->chunk_idx = 0;
                 }
             }
             break;
@@ -379,6 +404,8 @@ static struct lws_protocols ws_protocols[] = {
  * Check and reconnect WebSocket if needed
  */
 static int ensure_ws_connection(void) {
+    std::lock_guard<std::recursive_mutex> lock(g_ws_mutex);
+    
     if (g_ws_context && g_ws_wsi && g_ws_connected && g_ws_data && g_ws_data->connected) {
         return 0;
     }
@@ -402,6 +429,9 @@ static int ensure_ws_connection(void) {
     info.port = CONTEXT_PORT_NO_LISTEN;
     info.options = LWS_SERVER_OPTION_VALIDATE_UTF8;
     info.protocols = ws_protocols;
+    info.ka_time = 30;           // Keep-alive probe interval (seconds)
+    info.ka_interval = 10;       // Keep-alive probe interval between probes
+    info.ka_probes = 3;          // Number of keep-alive probes before disconnect
     
     g_ws_context = lws_create_context(&info);
     if (!g_ws_context) {
@@ -435,7 +465,14 @@ static int ensure_ws_connection(void) {
         
         if (g_ws_data && g_ws_data->connected) {
             g_ws_connected = true;
-            printf("[WebSocket] Connected!\n");
+            size_t current_chunk_size;
+            {
+                std::lock_guard<std::mutex> chunk_lock(g_ws_chunk_mutex);
+                current_chunk_size = ws_chunk_size;
+            }
+            g_ws_data->chunk_idx = 0;
+            g_ws_data->chunk_size = current_chunk_size;
+            printf("[WebSocket] Connected! (chunk_size=%zu)\n", current_chunk_size);
             return 0;
         }
         
@@ -460,19 +497,39 @@ static void service_ws(int timeout_ms) {
 }
 
 /**
- * Cleanup persistent WebSocket connection
+ * Cleanup persistent WebSocket connection (thread-safe)
  */
 static void cleanup_ws_connection(void) {
+    std::lock_guard<std::recursive_mutex> lock(g_ws_mutex);
     if (g_ws_context) {
         lws_context_destroy(g_ws_context);
         g_ws_context = NULL;
         g_ws_wsi = NULL;
         g_ws_connected = false;
+        g_ws_data = NULL;
     }
 }
 
 /**
- * Send audio to ESP-MIAO server via WebSocket using persistent connection
+ * Close the current WebSocket connection gracefully (thread-safe)
+ */
+static void close_ws_connection(void) {
+    std::lock_guard<std::recursive_mutex> lock(g_ws_mutex);
+    if (g_ws_wsi && g_ws_context) {
+        lws_close_reason(g_ws_wsi, LWS_CLOSE_STATUS_NORMAL, NULL, 0);
+        service_ws(100);
+    }
+    if (g_ws_context) {
+        lws_context_destroy(g_ws_context);
+        g_ws_context = NULL;
+        g_ws_wsi = NULL;
+        g_ws_connected = false;
+        g_ws_data = NULL;
+    }
+}
+
+/**
+ * Send audio to ESP-MIAO server via WebSocket (transaction mode - one connection per send)
  */
 static int send_audio_to_server(uint8_t* audio_data, size_t audio_size, float confidence) {
     if (!audio_data || audio_size == 0) {
@@ -480,34 +537,16 @@ static int send_audio_to_server(uint8_t* audio_data, size_t audio_size, float co
         return -1;
     }
     
-    // Skip if another WebSocket operation is in progress and not connected
-    if (g_ws_busy.load() && !g_ws_connected) {
-        printf("[WebSocket] Skipping - another operation in progress and not connected\n");
-        return -1;
+    // Each thread creates its own WebSocket connection - no mutex needed
+    bool connection_ok = false;
+    
+    if (ensure_ws_connection() == 0 && g_ws_wsi && g_ws_data) {
+        connection_ok = true;
     }
     
-    if (g_ws_busy.load()) {
-        printf("[WebSocket] Skipping - another WebSocket operation in progress\n");
-        return -1;
-    }
-    
-    // Mark as busy
-    g_ws_busy.store(true);
-    
-    // Lock mutex for the entire operation
-    g_ws_mutex.lock();
-    
-    if (ensure_ws_connection() != 0) {
-        g_ws_busy.store(false);
-        g_ws_mutex.unlock();
-        return -1;
-    }
-    
-    if (!g_ws_wsi || !g_ws_data) {
-        printf("[WebSocket] ERROR: Connection not ready (wsi=%p, data=%p)\n", 
-               (void*)g_ws_wsi, (void*)g_ws_data);
-        g_ws_busy.store(false);
-        g_ws_mutex.unlock();
+    if (!connection_ok) {
+        printf("[WebSocket] ERROR: Connection failed\n");
+        close_ws_connection();
         return -1;
     }
     
@@ -522,25 +561,20 @@ static int send_audio_to_server(uint8_t* audio_data, size_t audio_size, float co
     g_ws_data->write_pending = true;
     g_ws_data->audio_sent = 0;
     
+    size_t current_chunk_size;
+    {
+        std::lock_guard<std::mutex> chunk_lock(g_ws_chunk_mutex);
+        current_chunk_size = ws_chunk_size;
+    }
+    g_ws_data->chunk_size = current_chunk_size;
+    g_ws_data->chunk_idx = 0;
+    
     service_ws(100);
     
     if (!g_ws_wsi || !g_ws_data || !g_ws_data->connected) {
         printf("[WebSocket] Connection lost during setup, reconnecting...\n");
-        if (ensure_ws_connection() != 0) {
-            g_ws_busy.store(false);
-            g_ws_mutex.unlock();
-            return -1;
-        }
-        if (!g_ws_wsi || !g_ws_data) {
-            printf("[WebSocket] ERROR: Still no connection after retry\n");
-            g_ws_busy.store(false);
-            g_ws_mutex.unlock();
-            return -1;
-        }
-        g_ws_data->audio_data = audio_data;
-        g_ws_data->audio_size = audio_size;
-        g_ws_data->write_pending = true;
-        g_ws_data->audio_sent = 0;
+        close_ws_connection();
+        return -1;
     }
     
     int total_samples = audio_size / 2;
@@ -559,8 +593,7 @@ static int send_audio_to_server(uint8_t* audio_data, size_t audio_size, float co
     
     if (!g_ws_wsi) {
         printf("[WebSocket] ERROR: Lost wsi before writable callback\n");
-        g_ws_busy.store(false);
-        g_ws_mutex.unlock();
+        close_ws_connection();
         return -1;
     }
     lws_callback_on_writable(g_ws_wsi);
@@ -569,8 +602,7 @@ static int send_audio_to_server(uint8_t* audio_data, size_t audio_size, float co
     while (wait_count < 500 && g_ws_data && g_ws_data->audio_sent < g_ws_data->audio_size) {
         if (!g_ws_wsi || !g_ws_data) {
             printf("[WebSocket] Connection lost during send\n");
-            g_ws_busy.store(false);
-            g_ws_mutex.unlock();
+            close_ws_connection();
             return -1;
         }
         service_ws(10);
@@ -595,8 +627,7 @@ static int send_audio_to_server(uint8_t* audio_data, size_t audio_size, float co
     while (wait_count < 100) {  // 5 seconds max wait for response (100 * 50ms)
         if (!g_ws_wsi) {
             printf("[WebSocket] Connection closed during wait\n");
-            g_ws_busy.store(false);
-            g_ws_mutex.unlock();
+            close_ws_connection();
             return -1;
         }
         service_ws(50);
@@ -616,8 +647,8 @@ static int send_audio_to_server(uint8_t* audio_data, size_t audio_size, float co
         printf("[WebSocket] Response timeout, continuing...\n");
     }
     
-    g_ws_busy.store(false);
-    g_ws_mutex.unlock();
+    // Transaction mode: close connection after each audio send
+    close_ws_connection();
     return got_response ? 0 : -1;
 }
 
@@ -1013,7 +1044,17 @@ int main(int argc, char **argv)
             printf("Record duration after wake: %d seconds\n", record_after_wake_sec);
         }
         else if (strcmp(argv[ix], "--chunk-size") == 0 && ix + 1 < argc) {
-            ws_chunk_size = atoi(argv[++ix]);
+            {
+                std::lock_guard<std::mutex> lock(g_ws_chunk_mutex);
+                ws_chunk_size = atoi(argv[++ix]);
+                if (ws_chunk_size < 4096) {
+                    printf("WARNING: chunk-size %d too small, using 4096\n", ws_chunk_size);
+                    ws_chunk_size = 4096;
+                } else if (ws_chunk_size > 65536) {
+                    printf("WARNING: chunk-size %d too large, using 65536\n", ws_chunk_size);
+                    ws_chunk_size = 65536;
+                }
+            }
             printf("WebSocket chunk size: %d bytes\n", ws_chunk_size);
         }
         else if (strcmp(argv[ix], "--ws-wait") == 0 && ix + 1 < argc) {
@@ -1108,6 +1149,15 @@ int main(int argc, char **argv)
     while (1) {
         int x = snd_pcm_readi(capture_handle, classifier_slice_buffer, EI_CLASSIFIER_SLICE_SIZE);
         if (x != EI_CLASSIFIER_SLICE_SIZE) {
+            // Handle recoverable ALSA errors (buffer underrun/overrun)
+            if (x == -EPIPE) {
+                snd_pcm_drop(capture_handle);
+                snd_pcm_prepare(capture_handle);
+                continue;
+            } else if (x == -EAGAIN) {
+                usleep(1000);
+                continue;
+            }
             printf("Failed to read audio data (%d)\n", x);
             deinit_fft_vad();
             return 1;
@@ -1178,29 +1228,41 @@ int main(int argc, char **argv)
                 record_remaining_slices--;
                 
                 if (record_remaining_slices == 0) {
-                    // Recording complete - write to temp file and spawn voice client
+                    // Recording complete - send to server asynchronously
                     printf("[VoiceClient] Recording complete, sending to server...\n");
                     
-                    // Write to temp file
+                    // Write to temp file for debugging
                     FILE* tmp = fopen("/tmp/voice_client_audio.raw", "wb");
                     if (tmp) {
                         fwrite(voice_client_buffer, 1, voice_client_buffer_size, tmp);
                         fclose(tmp);
+                    }
+                    
+                    // Copy buffer data before freeing (thread will use it)
+                    uint8_t* buffer_copy = (uint8_t*)malloc(voice_client_buffer_size);
+                    if (buffer_copy) {
+                        memcpy(buffer_copy, voice_client_buffer, voice_client_buffer_size);
+                        size_t buffer_size_copy = voice_client_buffer_size;
                         
-                        // Copy buffer data before freeing (since thread is detached)
-                        uint8_t* buffer_copy = (uint8_t*)malloc(voice_client_buffer_size);
-                        if (buffer_copy) {
-                            memcpy(buffer_copy, voice_client_buffer, voice_client_buffer_size);
-                            size_t buffer_size_copy = voice_client_buffer_size;
-                            
-                            // Send audio via WebSocket (in a separate thread to not block)
+                        // Check if a transmission is already in progress - if so, skip
+                        bool expected = false;
+                        if (g_ws_thread_running.compare_exchange_strong(expected, true)) {
+                            // Send audio via WebSocket (async - does not block main thread)
                             std::thread ws_thread([buffer_copy, buffer_size_copy]() {
-                                printf("[WebSocket] Starting WebSocket client...\n");
-                                send_audio_to_server(buffer_copy, buffer_size_copy, 0.9f);
+                                int ws_result = send_audio_to_server(buffer_copy, buffer_size_copy, 0.9f);
+                                if (ws_result == 0) {
+                                    printf("[VoiceClient] Audio sent successfully!\n");
+                                } else {
+                                    printf("[VoiceClient] Audio send failed (result=%d)\n", ws_result);
+                                }
+                                g_ws_thread_running.store(false);
                                 free(buffer_copy);
-                                printf("[WebSocket] Done, waiting for next wake...\n");
                             });
                             ws_thread.detach();
+                        } else {
+                            // Another transmission in progress, skip this one
+                            printf("[VoiceClient] Skipping - transmission in progress\n");
+                            free(buffer_copy);
                         }
                     }
                     
