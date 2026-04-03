@@ -1,0 +1,25 @@
+{
+  "server": {
+    "url": "ws://192.168.1.16:8000/ws/laptop_01",
+    "timeout": 30
+  },
+  "audio": {
+    "record_duration_sec": 3,
+    "sample_rate": 16000,
+    "device": "plughw:1,7"
+  },
+  "wake_word": {
+    "label": "heymiaomiao",
+    "threshold": 0.825,
+    "vad_mode": "snr",
+    "gain": 1.5
+  },
+  "vad": {
+    "rms_threshold": 0.01,
+    "snr_threshold": 3.0
+  },
+  "client": {
+    "device_id": "laptop_01",
+    "transfer_mode": "binary"
+  }
+}

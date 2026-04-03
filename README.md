@@ -1,390 +1,142 @@
-# Edge Impulse Linux SDK for C++
+# ESP-MIAO 筆電語音客戶端: purr (取貓滿足的呼嚕叫聲)
 
-This library lets you run machine learning models and collect sensor data on Linux machines using C++. This SDK is part of [Edge Impulse](https://www.edgeimpulse.com) where we enable developers to create the next generation of intelligent device solutions with embedded machine learning. [Start here to learn more and train your first model](https://docs.edgeimpulse.com).
+一個獨立的喚醒詞偵測與語音指令系統，專為 Linux 設計，可將音訊傳送到 ESP-MIAO 伺服器進行語音轉文字處理。
 
-## Installation guide
+## 功能特色
 
-1. Install GNU Make and a recent C++ compiler (tested with GCC 8 on the Raspberry Pi, and Clang on other targets).
-1. Clone this repository and initialize the submodules:
+- **喚醒詞偵測**：使用 Edge Impulse 機器學習模型偵測「heymiaomiao」
+- **語音活動偵測 (VAD)**：基於 SNR 的偵測方式，可在 3 公尺以上的距離可靠運作
+- ** WebSocket 串流**：透過二進制 WebSocket 將 PCM 音訊傳送至 ESP-MIAO 伺服器
+- **指令執行**：伺服器處理語音並透過 MQTT 執行指令
 
-    ```
-    $ git clone https://github.com/edgeimpulse/example-standalone-inferencing-linux
-    $ cd example-standalone-inferencing-linux && git submodule update --init --recursive
-    ```
-
-1. If you want to use the audio or camera examples, you'll need to install libasound2 and OpenCV 4. You can do so via:
-
-    **Linux**
-
-    ```
-    $ sudo apt install libasound2-dev
-    $ sh build-opencv-linux.sh          # only needed if you want to run the camera example
-    ```
-
-    > Note: If you can't find `alsa/asoundlib.h` during building you may need to reboot after installing libasound2 to see effects.
-
-    **macOS**
-
-    ```
-    $ sh build-opencv-mac.sh            # only needed if you want to run the camera example
-    ```
-
-    Note that you cannot run any of the audio examples on macOS, as these depend on libasound2, which is not available there.
-
-    **Linux - aarch64 (cross-compile)**
-
-    To cross-compile the OpenCV libraries for aarch64:
-
-    ```
-    $ CC=<your-CC-aarch64-cross-compiler> \
-      CXX=<your-CXX-aarch64-cross-compiler> \
-      sh build-opencv-linux-aarch64-cross-compile.sh --build-only          # only needed if you want to run the camera example
-    ```
-
-The `--build-only` flag will build and install the libraries and binaries in `<path-to-script>/opencv/build_opencv/install/`. Copy the contents of `install/` directory to the target, somewhere discoverable by your `PATH`.
-
-## Collecting data
-
-Before you can classify data you'll first need to collect it. If you want to collect data from the camera or microphone on your system you can use the Edge Impulse CLI, and if you want to collect data from different sensors (like accelerometers or proprietary control systems) you can do so in a few lines of code.
-
-### Collecting data from the camera or microphone
-
-To collect data from the camera or microphone, follow the [getting started guide](https://docs.edgeimpulse.com/docs/edge-impulse-for-linux) for your development board.
-
-### Collecting data from other sensors
-
-To collect data from other sensors you'll need to write some code to collect the data from an external sensor, wrap it in the Edge Impulse Data Acquisition format, and upload the data to the Ingestion service. [Here's an end-to-end example](https://github.com/edgeimpulse/example-standalone-inferencing-linux/blob/master/source/collect.cpp) that you can build via:
+## 系統架構
 
 ```
-$ APP_COLLECT=1 make -j`nproc`
+┌─────────────────┐    WebSocket     ┌─────────────────┐    MQTT     ┌─────────┐
+│  筆電客戶端     │ ──────────────>  │  ESP-MIAO RPi4 │ ──────────> │  智慧   │
+│  (本程式)      │   二進制音訊     │   (Faster      │   指令     │  家庭   │
+│                │ <──────────────  │    Whisper)    │            │  裝置   │
+└─────────────────┘   JSON 動作回應  └─────────────────┘            └─────────┘
 ```
 
-## Classifying data
+## 環境需求
 
-This repository comes with three classification examples:
+- Linux（已於 x86_64 Debian 測試）
+- ALSA 開發庫：`sudo apt install libasound2-dev`
+- libwebsockets（C 語言庫，非 C++）：`sudo apt install libwebsockets-dev`
+- ESP-MIAO 伺服器需運行於 `ws://192.168.1.16:8000/ws/laptop_01`
 
-* [custom](https://github.com/edgeimpulse/example-standalone-inferencing-linux/blob/master/source/custom.cpp) - classify custom sensor data (`APP_CUSTOM=1`).
-* [audio](https://github.com/edgeimpulse/example-standalone-inferencing-linux/blob/master/source/audio.cpp) - realtime audio classification (`APP_AUDIO=1`).
-* [camera](https://github.com/edgeimpulse/example-standalone-inferencing-linux/blob/master/source/camera.cpp) - realtime image classification (`APP_CAMERA=1`).
+## 編譯建置
 
-To build an application:
+```bash
+# 清除並重新編譯
+make APP_AUDIO=1 clean
+make APP_AUDIO=1 -j4
 
-1. [Train an impulse](https://docs.edgeimpulse.com/docs).
-1. Export your trained impulse as a C++ Library from the Edge Impulse Studio (see the **Deployment** page) and copy the folders into this repository.
-1. Build the application via:
-
-    ```
-    $ APP_CUSTOM=1 make -j`nproc`
-    ```
-
-    Replace `APP_CUSTOM=1` with the application you want to build. See 'Hardware acceleration' below for the hardware specific flags. You probably want these.
-
-1. The application is in the build directory:
-
-    ```
-    $ ./build/custom
-    ```
-
-### Hardware acceleration
-
-For many targets there is hardware acceleration available. To enable this:
-
-**Armv7l Linux targets**
-
-> e.g. Raspberry Pi 4
-
-Build with the following flags:
-
-```
-$ APP_CUSTOM=1 TARGET_LINUX_ARMV7=1 USE_FULL_TFLITE=1 make -j`nproc`
+# 執行檔位置：build/audio
 ```
 
-**AARCH64 Linux targets**
+## 使用方式
 
-> e.g. NVIDIA Jetson Orin Series, NVIDIA Jetson, Renesas RZ/V2L, Texas Instruments TDA4VM
+```bash
+# 使用預設設定執行
+./build/audio plughw:1,7
 
-> See the [AARCH64 with AI Acceleration](#aarch64-with-ai-acceleration) section below for information on enabling hardware (AI) acceleration for your AARCH64 Linux target.
+# 啟用語音客戶端功能
+./build/audio plughw:1,7 --voice-client
 
-1. Install Clang:
-
-    ```
-    $ sudo apt install -y clang
-    ```
-
-1. Build with the following flags:
-
-    ```
-    $ APP_CUSTOM=1 TARGET_LINUX_AARCH64=1 USE_FULL_TFLITE=1 CC=clang CXX=clang++ make -j`nproc`
-    ```
-
-**x86 Linux targets**
-
-Build with the following flags:
-
-```
-$ APP_CUSTOM=1 TARGET_LINUX_X86=1 USE_FULL_TFLITE=1 make -j`nproc`
+# 參數說明
+# - plughw:1,7 = DMIC16kHz 裝置（提供精確的 16kHz 取樣率）
+# - --voice-client = 啟用 WebSocket 傳送到 ESP-MIAO 伺服器
 ```
 
-**Intel-based Macs**
+## 設定檔
 
-Build with the following flags:
+編輯 `config.json` 來設定：
+- 伺服器網址
+- 裝置 ID
+- 錄音时长
+- 音訊增益
 
-```
-$ APP_CUSTOM=1 TARGET_MAC_X86_64=1 USE_FULL_TFLITE=1 make -j`nproc`
-```
+## 音訊格式
 
-**Apple silicon based Macs**
+- 取樣率：16kHz
+- 位元深度：16 位元帶符號整數（PCM）
+- 聲道：單聲道
+- 傳輸模式：二進制 WebSocket
 
-Build with the following flags:
+## WebSocket 通訊協定
 
-```
-$ APP_CUSTOM=1 TARGET_MAC_ARM64=1 USE_FULL_TFLITE=1 make -j`nproc`
-```
+### 連接模式：交易模式（Transaction Mode）
 
-### AARCH64 with AI Acceleration
+本客戶端採用交易模式，每次喚醒後建立新連接、傳送後立即關閉：
+- 每次喚醒建立新 WebSocket 連接
+- 傳送完成後主動關閉連接
+- 傳輸過程不阻塞主執行緒（非同步）
+- 如果前一次傳輸仍在進行中，會跳過新的傳輸
 
-#### NVIDIA Jetson Orin - TensorRT (JetPack 5.1.2)
+### 傳輸流程
 
-> NVIDIA Jetson AGX Orin Series, Jetson Orin NX Series, Jetson Orin Nano Series
+1. **連線**：客戶端連線至 `ws://192.168.1.16:8000/ws/laptop_01`
+2. **時間同步**：伺服器傳送 `time_sync` 訊息
+3. **喚醒後傳送**：
+   - 客戶端傳送 `audio_start` 包含元資料
+   - 客戶端串流二進制 PCM 資料（預設 4096 bytes）
+   - 伺服器使用 Faster Whisper 處理
+   - 伺服器回傳 `action` 動作回應
+4. **關閉**：客戶端主動關閉連接
 
-On the NVIDIA Jetson Orin you can also build with support for TensorRT, this fully leverages the GPU on the Jetson Orin. To build with TensorRT:
+### 傳輸參數
 
-1. Go to the **Deployment** page in the Edge Impulse Studio.
-1. Select the 'TensorRT library', and the 'float32' optimizations.
-1. Build the library and copy the folders into this repository.
-1. Download the shared libraries via:
+| 參數 | 預設值 | 說明 |
+|------|--------|------|
+| 分塊大小 | 4096 bytes | 可用 `--chunk-size` 調整 |
+| 總資料量 | 96000 bytes | 3 秒 × 16kHz × 2 bytes |
+| 錄音時長 | 3 秒 | 可用 `--record-duration` 調整 |
 
-    ```
-    $ sh ./tflite/linux-jetson-nano/download.sh
-    ```
+### 命令列參數
 
-1. Build your application with:
+```bash
+./build/audio plughw:1,7 --voice-client [選項]
 
-    ```
-    $ APP_CUSTOM=1 TARGET_JETSON_ORIN=1 make -j`nproc`
-    ```
-
-
-#### NVIDIA Jetson - TensorRT (JetPack 4.6.4)
-
-> NVIDIA Jetson Xavier NX Series, Jetson TX2 Series, Jetson AGX Xavier Series, Jetson Nano, Jetson TX1
-
-On the NVIDIA Jetson you can also build with support for TensorRT, this fully leverages the GPU on the Jetson. To build with TensorRT:
-
-1. Go to the **Deployment** page in the Edge Impulse Studio.
-1. Select the 'TensorRT library', and the 'float32' optimizations.
-1. Build the library and copy the folders into this repository.
-1. Download the shared libraries via:
-
-    ```
-    $ sh ./tflite/linux-jetson-nano/download.sh
-    ```
-
-1. Build your application with:
-
-    ```
-    $ APP_CUSTOM=1 TARGET_JETSON=1 make -j`nproc`
-    ```
-
-Note that there is significant ramp up time required for TensorRT. The first time you run a new model the model needs to be optimized - which might take up to 30 seconds, then on every startup the model needs to be loaded in - which might take up to 5 seconds. After this, the GPU seems to be warming up, so expect full performance about 2 minutes in. To do a fair performance comparison you probably want to use the custom application (no camera / microphone overhead) and run the classification in a loop.
-
-#### Renesas RZ/V2L - DRP-AI TVM
-
-On the Renesas RZ/V2L you can also build with support for DRP-AI using DRPAI TVM framework.
-
-> To build solely using the DRPAI Translator see Renesas RZ/V2L - DRP-AI Section.
-
-
-1. Go to the **Deployment** page in the Edge Impulse Studio.
-1. Select the 'DRP-AI TVM library', and the 'float32' optimizations.
-
-> Note: currently only RGB MobileNetV2 Image Classification, FOMO and [YOLOv5 (v5)](https://github.com/edgeimpulse/yolov5/tree/v5) models supported.
-
-1. Build the library and copy the folders into this repository.
-
-1. Build your application with:
-
-    ```
-    $ USE_TVM=1 TARGET_RENESAS_RZV2L=1 make -j`nproc`
-    ```
-
-#### Renesas RZ/V2L - DRP-AI
-
-On the Renesas RZ/V2L you can also build with support for DRP-AI, this fully leverages the DRP and AI-MAC on the Renesas RZ/V2L.
-
-1. Go to the **Deployment** page in the Edge Impulse Studio.
-1. Select the 'DRP-AI library', and the 'float32' optimizations.
-
-> Note: currently only RGB MobileNetV2 Image Classification, FOMO and [YOLOv5 (v5)](https://github.com/edgeimpulse/yolov5/tree/v5) models supported.
-
-1. Build the library and copy the folders into this repository.
-
-1. Build your application with:
-
-    ```
-    $ TARGET_RENESAS_RZV2L=1 make -j`nproc`
-    ```
-
-#### Renesas RZ/G2L
-
-To build for the Renesas RZ/G2L is as follows:
-
-1. Go to the **Deployment** page in the Edge Impulse Studio.
-1. Select the 'C++ library'.
-1. Build the library and copy the folders into this repository.
-1. Build your application with:
-
-    ```
-    $ TARGET_RENESAS_RZG2L=1 make -j`nproc`
-    ```
-
-#### BrainChip AKD1000
-
-You can build EIM or other inferencing examples with the support for BrainChip AKD1000 NSoC. Currently, it is supported on Linux boards with x86_64 or AARCH64 architectures.
-To build the application with support for AKD1000 NSoC, you need a Python development library on your build system.
-
-1. Install dependencies
-    Check if you have an output for `python3-config --cflags` command. If you get `bash: command not found: python3-config`, then try to install it with
-    ```
-    $ apt install -y python3-dev`
-    ```
-    Also, install the Python `akida` library
-    ```
-    $ pip3 install akida
-    ```
-1. Go to the **Deployment** page in the Edge Impulse Studio.
-1. Select the `Meta TF Model` and build.
-1. Extract the content of the downloaded zip archive into this directory.
-1. Build your application with `USE_AKIDA=1`, for example:
-
-    ```
-    $ USE_AKIDA=1 APP_EIM=1 TARGET_LINUX_AARCH64=1 make -j`nproc`
-    ```
-
-In case of any issues during runtime, check [Troubleshooting](https://docs.edgeimpulse.com/docs/development-platforms/officially-supported-ai-accelerators/akd1000#troubleshooting) section in our official documentation for AKD1000 NSoc.
-
-#### Texas Instruments TDA4VM (AM68PA), AM62A, AM68A - TI Deep Learning (TIDL)
-
-You can also build with support for TIDL, this fully leverages the Deep Learning Accelerator on the Texas Instruments TDA4VM (AM68PA), AM62A, AM68A.
-
-> [!IMPORTANT]
-> Texas Instruments boards are legacy-supported. Current version of Tensorflow Lite (2.16.1) is not supported, you need to checkout the earlier commit before proceeding.
-> `git checkout ab4fa0758093a0ebb713e49462ae3c615d19bfa1`
-
-##### TDA4VM (AM68PA)
-
-1. Go to the **Deployment** page in the Edge Impulse Studio.
-2. Select the 'TIDL-RT Library', and the 'float32' optimizations.
-3. Build the library and copy the folders into this repository.
-4. Build your (.eim) application:
-    ```
-    $ APP_EIM=1 TARGET_TDA4VM=1 make -j`nproc`
-    ```
-
-To build for ONNX runtime:
-
-```
-$ APP_EIM=1 TARGET_TDA4VM=1 USE_ONNX=1 make -j`nproc`
+選項：
+  --voice-client          啟用語音客戶端功能
+  --chunk-size <N>        WebSocket 分塊大小 (4096-65536)
+  --record-duration <N>    喚醒後錄音時長 (秒)
+  --ws-wait <N>           分塊間等待時間 (微秒)
 ```
 
-##### TI AM62A
+## VAD 實作历程
 
-1. Go to the **Deployment** page in the Edge Impulse Studio.
-2. Select the 'TIDL-RT Library (AM62A)', and the 'float32' optimizations.
-3. Build the library and copy the folders into this repository.
-4. Build your (.eim) application:
+- **RMS 僅用**：基本門檻偵測
+- **FFT 基礎**：失敗 — 機器噪音位於語音頻段內
+- **SNR 基礎**（目前使用）：最適合遠距離，在 3 公尺處可正常運作
 
-    ```
-    $ APP_EIM=1 TARGET_AM62A=1 make -j`nproc`
-    ```
+## 檔案說明
 
-To build for ONNX runtime:
+| 檔案 | 說明 |
+|------|------|
+| `source/audio.cpp` | 主程式 |
+| `config.json` | 設定檔 |
+| `voice_client.py` | Python 參考實作 |
+| `wakewords.sh` | 啟動腳本 |
+| `Makefile` | 編譯系統 |
 
-```
-$ APP_EIM=1 TARGET_AM62A=1 USE_ONNX=1 make -j`nproc`
-```
+## 疑難排解
 
-##### TI AM68A
+### 出現「invalid opcode 11」錯誤
+- **原因**：使用 `LWS_WRITE_TEXT` 而非 `LWS_WRITE_BINARY`
+- **解決**：音訊資料須使用 `LWS_WRITE_BINARY`
 
-1. Go to the **Deployment** page in the Edge Impulse Studio.
-2. Select the 'TIDL-RT Library (AM68A)', and the 'float32' optimizations.
-3. Build the library and copy the folders into this repository.
-4. Build your (.eim) application:
+### 多次喚醒後伺服器回應為「silence/noise」
+- **原因**：之前版本每次傳送都創建新連接，導致 WebSocket 狀態不一致
+- **解決**：已改用持久連接，請更新至 1.1.0 以上版本
 
-    ```
-    $ APP_EIM=1 TARGET_AM68A=1 make -j`nproc`
-    ```
+### 伺服器未收到完整音訊
+- 檢查防火牆：`sudo ufw allow 8000/tcp`
+- 確認網路穩定：檢查 RPi4 日誌中的「96000/96000 bytes」
+- 確認客戶端顯示「All audio sent!」
 
-To build for ONNX runtime:
-
-```
-$ APP_CUSTOM=1 TARGET_AM68A=1 USE_ONNX=1 make -j`nproc`
-```
-
-#### Qualcomm SoCs with Hexagon NPU
-
-For Qualcomm targets that have the Hexagon NPU on board (e.g. Dragonwing QCS6490 SoC, RB3 Gen 2 Dev Kit, Thundercomm RUBIK Pi 3, etc.), you can build the application with [TFLite QNN delegates support](https://docs.qualcomm.com/bundle/publicresource/topics/80-63442-50/tflite_delegate.html).
-
-1. Install the AI Engine Direct SDK:
-    * If you're on a Dragonwing development board running Ubuntu 24; open a terminal (on your development board) and run:
-
-        ```bash
-        # Install the SDK
-        wget -qO- https://cdn.edgeimpulse.com/qc-ai-docs/device-setup/install_ai_runtime_sdk.sh | bash
-
-        # Use the SDK in your current session
-        source ~/.bash_profile
-        ```
-
-    * If you're on another OS:
-        1. Download the [AI Engine Direct SDK](https://www.qualcomm.com/developer/software/qualcomm-ai-engine-direct-sdk)
-        2. Extract it and export the path to the SDK root, for example:
-
-            ```bash
-            export QNN_SDK_ROOT=/home/user/qairt/2.36.0.250627/
-            ```
-
-2. Go to the **Deployment** page in the Edge Impulse Studio.
-3. Select the 'C++ library' and choose optimization `Quantized (int8)`.
-4. Build the library and copy the folders into this repository.
-5. Build your application with `USE_QUALCOMM_QNN=1`, for example the EIM:
-
-    ```
-    $ APP_EIM=1 TARGET_LINUX_AARCH64=1 USE_QUALCOMM_QNN=1 make -j`nproc`
-    ```
-
-## Building .eim files
-
-To build Edge Impulse for Linux models ([eim files](https://docs.edgeimpulse.com/docs/edge-impulse-for-linux#eim-models)) that can be used by the Python, Node.js or Go SDKs build with `APP_EIM=1`:
-
-```
-$ APP_EIM=1 make -j`nproc`
-```
-
-The model will be placed in `build/model.eim` and can be used directly by your application.
-
-## Troubleshooting
-
-### Failed to allocate TFLite arena (0 bytes)
-
-If you see the error above, then you should be building with [hardware acceleration enabled](#hardware-acceleration). The reason is that when running without hardware optimizations enabled we run under TensorFlow Lite Micro and your model is not supported there (most likely you have unsupported ops or your model is too big for TFLM) - which is why we couldn't determine the arena size. Enabling hardware acceleration switches to full TensorFlow Lite.
-
-### Make sure you apply/link the Flex delegate before inference.
-
-On Linux platforms without a GPU or neural accelerator your model is ran using TensorFlow Lite. Not every model can be represented using native TensorFlow Lite operators; and for these models 'Flex' ops are injected in the model. To run these models you'll need to link with the flex delegate shared library when compiling your model, and then have this library installed on any device where you run the model. If this is the case you'll seen an error like:
-
-```
-ERROR: Regular TensorFlow ops are not supported by this interpreter. Make sure you apply/link the Flex delegate before inference.
-ERROR: Node number 33 (FlexErf) failed to prepare.
-```
-
-To solve this:
-
-1. Download the flex delegates shared library via:
-
-    ```
-    bash tflite/download_flex_delegates.sh
-    ```
-
-2. Build your application with `LINK_TFLITE_FLEX_LIBRARY=1` .
-3. Copy the shared library for your platform to `/usr/lib` or `/usr/local/lib` to run your application (see [Docs: Flex delegates](https://docs.edgeimpulse.com/docs/edge-impulse-for-linux/flex-delegates)).
+### VAD 偵測效果不佳
+- 調整原始碼中的 SNR 門檻值
+- 嘗試其他音訊裝置

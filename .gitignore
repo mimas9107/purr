@@ -1,30 +1,37 @@
+# Build outputs
 build/
-*.gcda
-deploy.zip
+out/
 *.o
-convert/node_modules/
+*.gcda
+
+# Dependencies (external libraries)
+edge-impulse-sdk/
+ingestion-sdk-c/
 tflite-model/
 model-parameters/
-edge-impulse-sdk
-features.txt
-images/
-convert/
-output.*.txt
-out/
-features*.txt
 opencv/
-*.onnx
-convert-savedmodel/saved_model/
-debug.bmp
-.DS_Store
-*.avi
+third_party/
+tidl-rt/
+tensorflow-lite/
 
-# Project specific
-audio
-config.json
-voice_client.py
-wakewords.sh
-test*.wav
-build.sh
-README.txt
-CMakeLists.txt
+# Temporary and generated files
+convert/
+convert-savedmodel/
+features.txt
+features*.txt
+output.*.txt
+debug.bmp
+
+# Model files
+*.onnx
+
+# OS files
+.DS_Store
+
+# Media
+images/
+*.avi
+*.wav
+
+# Archives
+deploy.zip
