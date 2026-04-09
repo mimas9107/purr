@@ -206,8 +206,9 @@ NAME = custom
 CXXSOURCES += source/custom.cpp
 else ifeq (${APP_AUDIO},1)
 NAME = audio
-CXXSOURCES += source/audio.cpp
-LDFLAGS += -lasound -lwebsockets
+CXXSOURCES += source/audio.cpp source/ws_client.cpp
+CFLAGS += -Ithird_party/ixwebsocket-lib/include
+LDFLAGS += -lasound -Lthird_party/ixwebsocket-lib/lib -lixwebsocket -lz -lpthread
 else ifeq (${APP_CAMERA},1)
 NAME = camera
 CFLAGS += -Iopencv/build_opencv/ -Iopencv/opencv/include -Iopencv/opencv/3rdparty/include -Iopencv/opencv/3rdparty/quirc/include -Iopencv/opencv/3rdparty/carotene/include -Iopencv/opencv/3rdparty/ittnotify/include -Iopencv/opencv/3rdparty/openvx/include -Iopencv/opencv/modules/video/include -Iopencv/opencv/modules/flann/include -Iopencv/opencv/modules/core/include -Iopencv/opencv/modules/stitching/include -Iopencv/opencv/modules/imgproc/include -Iopencv/opencv/modules/objdetect/include -Iopencv/opencv/modules/gapi/include -Iopencv/opencv/modules/world/include -Iopencv/opencv/modules/ml/include -Iopencv/opencv/modules/imgcodecs/include -Iopencv/opencv/modules/dnn/include -Iopencv/opencv/modules/dnn/src/vkcom/include -Iopencv/opencv/modules/dnn/src/ocl4dnn/include -Iopencv/opencv/modules/dnn/src/tengine4dnn/include -Iopencv/opencv/modules/videoio/include -Iopencv/opencv/modules/highgui/include -Iopencv/opencv/modules/features2d/include -Iopencv/opencv/modules/ts/include -Iopencv/opencv/modules/photo/include -Iopencv/opencv/modules/calib3d/include

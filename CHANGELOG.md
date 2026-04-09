@@ -2,6 +2,19 @@
 
 本專案的所有重要變更都會記錄在此文件中。
 
+## [1.3.0] - 2026-04-09
+### 架構變更
+- **替換 WebSocket 函式庫**：將原本基於 C 語言的 `libwebsockets` 替換為更現代、執行緒安全的 C++ `IXWebSocket`，大幅減少了程式碼複雜度並提高穩定性。
+- **WebSocket 模組化**：將 WebSocket 處理邏輯從 `audio.cpp` 抽離到獨立的 `source/ws_client.h` 和 `source/ws_client.cpp` 模組中。
+
+### WebSocket 穩定性改進
+- **解決 Data Races 問題**：不再依賴全域的 `mutex`、`atomic` 及 `g_ws_wsi` 處理連線狀態。每個 WebSocket 呼叫現在獨立運作，天然支持 thread-safe。
+- **無忙碌等待**：移除舊有無效率的忙碌等待 (`service_ws` / `usleep`)，改以 C++ 的 `std::promise` 與 `std::future` 以阻擋方式乾淨等待非同步結果。
+- **移除分塊限制**：IXWebSocket 內建完善的 Fragmentation 處理機制，不再需要應用層手動分塊傳輸，也因此移除了 `--chunk-size` 和 `--ws-wait` 參數。支援更大、更穩定的傳輸內容。
+
+### 建置系統變更
+- **依賴升級**：專案從依賴系統的 `libwebsockets` 改為靜態連結 `IXWebSocket` (包含 `-lixwebsocket`, `-lz`, `-lpthread`)。
+
 ## [1.2.0] - 2026-03-24
 opencode -s ses_2e1d8f4adffeGdvKDd8jz7dhm1
 ### 架構變更

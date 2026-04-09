@@ -23,7 +23,7 @@
 
 - Linux（已於 x86_64 Debian 測試）
 - ALSA 開發庫：`sudo apt install libasound2-dev`
-- libwebsockets（C 語言庫，非 C++）：`sudo apt install libwebsockets-dev`
+- IXWebSocket 靜態庫 (包含 `-lz`, `-lpthread`)
 - ESP-MIAO 伺服器需運行於 `ws://192.168.1.16:8000/ws/laptop_01`
 
 ## 編譯建置
@@ -90,9 +90,10 @@ make APP_AUDIO=1 -j4
 
 | 參數 | 預設值 | 說明 |
 |------|--------|------|
-| 分塊大小 | 4096 bytes | 可用 `--chunk-size` 調整 |
 | 總資料量 | 96000 bytes | 3 秒 × 16kHz × 2 bytes |
 | 錄音時長 | 3 秒 | 可用 `--record-duration` 調整 |
+
+> **註**：自 1.3.0 起採用 `IXWebSocket`，不再需要應用層設定分塊傳輸，故移除了 `--chunk-size` 和 `--ws-wait` 設定。
 
 ### 命令列參數
 
@@ -101,9 +102,7 @@ make APP_AUDIO=1 -j4
 
 選項：
   --voice-client          啟用語音客戶端功能
-  --chunk-size <N>        WebSocket 分塊大小 (4096-65536)
-  --record-duration <N>    喚醒後錄音時長 (秒)
-  --ws-wait <N>           分塊間等待時間 (微秒)
+  --record-duration <N>   喚醒後錄音時長 (秒)
 ```
 
 ## VAD 實作历程
@@ -117,6 +116,8 @@ make APP_AUDIO=1 -j4
 | 檔案 | 說明 |
 |------|------|
 | `source/audio.cpp` | 主程式 |
+| `source/ws_client.cpp` | WebSocket 客戶端實作 |
+| `source/ws_client.h` | WebSocket 客戶端介面 |
 | `config.json` | 設定檔 |
 | `voice_client.py` | Python 參考實作 |
 | `wakewords.sh` | 啟動腳本 |
@@ -125,12 +126,12 @@ make APP_AUDIO=1 -j4
 ## 疑難排解
 
 ### 出現「invalid opcode 11」錯誤
-- **原因**：使用 `LWS_WRITE_TEXT` 而非 `LWS_WRITE_BINARY`
-- **解決**：音訊資料須使用 `LWS_WRITE_BINARY`
+- **原因**：過去使用文字而非二進制方式傳送。
+- **解決**：在 1.3.0 改用 `IXWebSocket` 後已改直接使用 `sendBinary`，避免此問題發生。
 
 ### 多次喚醒後伺服器回應為「silence/noise」
-- **原因**：之前版本每次傳送都創建新連接，導致 WebSocket 狀態不一致
-- **解決**：已改用持久連接，請更新至 1.1.0 以上版本
+- **原因**：之前的 WebSocket 狀態不一致問題。
+- **解決**：1.3.0 完全重寫底層，每次發送會創建獨立 WebSocket instance，不再有狀態污染影響。
 
 ### 伺服器未收到完整音訊
 - 檢查防火牆：`sudo ufw allow 8000/tcp`
