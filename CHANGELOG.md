@@ -1,3 +1,12 @@
+---
+name:          "CHANGELOG.md"
+description:   "專案變更日誌"
+created_date:  "2026/03/18 12:00:00"
+modified_date: "2026/06/18 10:00:00"
+project_version: "1.3.0"
+document_version: "1.0.0"
+agent_sign: ['human/name', 'gemini cli/current_agent']
+---
 # 變更日誌
 
 本專案的所有重要變更都會記錄在此文件中。

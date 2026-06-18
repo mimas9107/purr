@@ -1,3 +1,12 @@
+---
+name:          "README.md"
+description:   "ESP-MIAO 筆電語音客戶端專案說明"
+created_date:  "2026/03/18 12:00:00"
+modified_date: "2026/06/18 10:00:00"
+project_version: "1.3.0"
+document_version: "1.0.0"
+agent_sign: ['human/name', 'gemini cli/current_agent']
+---
 # ESP-MIAO 筆電語音客戶端: purr (取貓滿足的呼嚕叫聲)
 
 一個獨立的喚醒詞偵測與語音指令系統，專為 Linux 設計，可將音訊傳送到 ESP-MIAO 伺服器進行語音轉文字處理。
