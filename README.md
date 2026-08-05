@@ -2,10 +2,10 @@
 name:          "README.md"
 description:   "ESP-MIAO 筆電語音客戶端專案說明"
 created_date:  "2026/03/18 12:00:00"
-modified_date: "2026/06/18 10:00:00"
-project_version: "1.3.0"
+modified_date: "2026/08/05 10:00:00"
+project_version: "1.4.0"
 document_version: "1.0.0"
-agent_sign: ['human/name', 'gemini cli/current_agent']
+agent_sign: ['human/name', 'opencode/current_agent']
 ---
 # ESP-MIAO 筆電語音客戶端: purr (取貓滿足的呼嚕叫聲)
 
@@ -76,21 +76,23 @@ make APP_AUDIO=1 -j4
 
 ## WebSocket 通訊協定
 
-### 連接模式：交易模式（Transaction Mode）
+### 連接模式：串流交易模式（Streaming Transaction Mode）
 
-本客戶端採用交易模式，每次喚醒後建立新連接、傳送後立即關閉：
+本客戶端採用串流模式，與 esp-miao v0.9.0 對齊：
 - 每次喚醒建立新 WebSocket 連接
-- 傳送完成後主動關閉連接
-- 傳輸過程不阻塞主執行緒（非同步）
-- 如果前一次傳輸仍在進行中，會跳過新的傳輸
+- 喚醒後**邊錄邊送**：每個音訊 slice 立即以 binary frame 送出
+- 偵測到尾部靜音（≈300ms）即發送 `audio_end` 提前結束
+- 若語音未完，仍受 `--record-duration` 上限保護（預設 3 秒）
+- 結束後在背景等待伺服器回應（不阻塞音訊擷取）
 
 ### 傳輸流程
 
 1. **連線**：客戶端連線至 `ws://192.168.1.16:8000/ws/laptop_01`
 2. **時間同步**：伺服器傳送 `time_sync` 訊息
 3. **喚醒後傳送**：
-   - 客戶端傳送 `audio_start` 包含元資料
-   - 客戶端串流二進制 PCM 資料（預設 4096 bytes）
+   - 客戶端傳送 `audio_start` 包含元資料（信心度為實際偵測值）
+   - 客戶端逐 slice 串流二進制 PCM 資料
+   - 連續尾部靜音 → 客戶端發送 `audio_end`（或達到最大時長）
    - 伺服器使用 Faster Whisper 處理
    - 伺服器回傳 `action` 動作回應
 4. **關閉**：客戶端主動關閉連接
@@ -99,10 +101,13 @@ make APP_AUDIO=1 -j4
 
 | 參數 | 預設值 | 說明 |
 |------|--------|------|
-| 總資料量 | 96000 bytes | 3 秒 × 16kHz × 2 bytes |
-| 錄音時長 | 3 秒 | 可用 `--record-duration` 調整 |
+| 錄音時長上限 | 3 秒 | 可用 `--record-duration` 調整 |
+| 切片大小 | `EI_CLASSIFIER_SLICE_SIZE` 樣本 | 由 Edge Impulse 模型決定 |
+| 早結束靜音閾值 | 12 slices (≈ 300ms) | 連續低於 `vad.rms_threshold` |
+| 早結束最小保護 | 6 slices (≈ 200ms) | 避免喚醒詞尾音誤觸發 |
 
 > **註**：自 1.3.0 起採用 `IXWebSocket`，不再需要應用層設定分塊傳輸，故移除了 `--chunk-size` 和 `--ws-wait` 設定。
+> **註**：自 1.4.0 起改為串流模式，並對齊 esp-miao v0.9.0 的 `audio_end` 早結束協議。
 
 ### 命令列參數
 

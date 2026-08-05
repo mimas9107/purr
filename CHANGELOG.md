@@ -2,14 +2,33 @@
 name:          "CHANGELOG.md"
 description:   "專案變更日誌"
 created_date:  "2026/03/18 12:00:00"
-modified_date: "2026/06/18 10:00:00"
-project_version: "1.3.0"
+modified_date: "2026/08/05 10:00:00"
+project_version: "1.4.0"
 document_version: "1.0.0"
-agent_sign: ['human/name', 'gemini cli/current_agent']
+agent_sign: ['human/name', 'opencode/current_agent']
 ---
 # 變更日誌
 
 本專案的所有重要變更都會記錄在此文件中。
+
+## [1.4.0] - 2026-08-05
+### 傳輸架構變更
+- **真實串流模式**：從「先累積 96KB 再一次性送出」改為「邊錄邊送」。每次喚醒後建立一條 WebSocket 連線，每個音訊 slice 立刻以 binary frame 送至伺服器。
+- **對齊 esp-miao v0.9.0 `audio_end` 協議**：當偵測到連續尾部靜音（≥12 slices ≈ 300ms）時主動發送 `audio_end`，讓伺服器提前結束串流處理；最大時長仍為 `--record-duration` 設定（預設 3 秒）。
+- **信心度修正**：喚醒詞信心度由寫死 `0.9` 改為實際偵測值（`result.classification[heymiaomiao].value`），透過 `audio_start.payload.confidence` 送出。
+
+### 模組化
+- **新增 `ws_session_*` API**：`ws_client.h` 增 `ws_session_begin / send_audio / end / abort`，分離「建立連線 / 串流 / 結束」三階段；`ws_send_audio` 仍保留為一次性 API，向下相容。
+- **簡化傳輸執行緒模型**：移除 detached worker thread 與 96KB 緩衝區 malloc，改由主音訊迴圈直接驅動串流；結束時才在 detached thread 等待伺服器回應，避免 ASR+LLM 延遲卡住音訊擷取。
+
+### 串流 VAD
+- 在既有的 SNR/RMS VAD 基礎上加入尾部靜音計數器；前 6 slices 為最小保護（避免誤觸喚醒詞尾音），之後連續 12 slices 低於 `vad.rms_threshold` 即觸發早結束。
+- 偵測器使用既有 `last_vad_rms`，不增加 FFT/ZCR 計算成本（ponytail：使用最便宜的已計算訊號；如需更精確再升級為 MAE+ZCR）。
+
+### 技術變更
+- `g_wake_confidence` 為新增 `std::atomic<float>`，在 `classify_current_buffer` 寫入，供 `ws_session_begin` 讀取。
+- `STREAM_VAD_SILENCE_SLICES = 12`（≈ 300-400ms，依 `EI_CLASSIFIER_SLICE_SIZE`）、`STREAM_VAD_MIN_SLICES = 6` 為新增常數。
+- 移除 `/tmp/voice_client_audio.raw` 暫存檔與相關 fopen 邏輯（不再需要本地緩衝）。
 
 ## [1.3.0] - 2026-04-09
 ### 架構變更

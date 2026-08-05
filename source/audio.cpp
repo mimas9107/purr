@@ -134,6 +134,16 @@ static bool voice_client_triggered = false;
 // Async mode: track if a transmission is in progress
 static std::atomic<bool> g_ws_thread_running{false};
 
+// Latest wake word confidence (read by the streaming sender)
+static std::atomic<float> g_wake_confidence{0.0f};
+
+// Streaming VAD: how many consecutive below-threshold slices we tolerate
+// before ending the stream early. At 16kHz / EI_CLASSIFIER_SLICE_SIZE slices
+// per second, a slice is ~16-32ms. 12 slices ≈ 300-400ms of trailing silence.
+static int g_stream_silence_slices = 0;
+static const int STREAM_VAD_SILENCE_SLICES = 12;
+static const int STREAM_VAD_MIN_SLICES     = 6;   // ~200ms minimum before early-end is allowed
+
 // libalsa state
 static snd_pcm_t *capture_handle;
 static int channels = 1;
@@ -529,11 +539,15 @@ void classify_current_buffer() {
             printf("[%6.2fs] Wake word detected: %s (score=%.3f, rms=%.4f, fft=%.2f)\n", 
                    (float)slice_counter * EI_CLASSIFIER_SLICE_SIZE / (float)EI_CLASSIFIER_FREQUENCY,
                    wake_label, wake_score, last_vad_rms, last_fft_energy);
-            
+
+            // Publish the real confidence for the streaming sender
+            g_wake_confidence.store(wake_score);
+
             // Trigger voice client if enabled
             if (use_voice_client && !voice_client_triggered) {
                 voice_client_triggered = true;
-                printf("[%6.2fs] Starting post-wake recording (%d seconds)...\n",
+                g_stream_silence_slices = 0;
+                printf("[%6.2fs] Starting post-wake recording (up to %d seconds, early-end on silence)...\n",
                        (float)slice_counter * EI_CLASSIFIER_SLICE_SIZE / (float)EI_CLASSIFIER_FREQUENCY,
                        record_after_wake_sec);
             }
@@ -798,72 +812,97 @@ int main(int argc, char **argv)
         // 3. and classify!
         classify_current_buffer();
         
-        // Handle voice client recording after wake
+        // Handle voice client: stream live PCM chunks to the server
         if (use_voice_client && voice_client_triggered) {
             static int record_remaining_slices = 0;
-            static uint8_t* voice_client_buffer = nullptr;
-            static size_t voice_client_buffer_size = 0;
-            
+            static int slices_sent = 0;
+            static std::string session_device_id;
+
             if (record_remaining_slices == 0) {
-                // Start new recording - calculate required buffer size
+                // First slice of a new session: open the streaming connection.
                 int total_slices = record_after_wake_sec * EI_CLASSIFIER_FREQUENCY / EI_CLASSIFIER_SLICE_SIZE;
                 record_remaining_slices = total_slices;
-                voice_client_buffer_size = total_slices * EI_CLASSIFIER_SLICE_SIZE * sizeof(int16_t);
-                voice_client_buffer = (uint8_t*)malloc(voice_client_buffer_size);
-                printf("[VoiceClient] Recording %d seconds (%d slices)...\n", 
-                       record_after_wake_sec, total_slices);
-            }
-            
-            if (record_remaining_slices > 0 && voice_client_buffer) {
-                // Copy audio data to buffer
-                size_t offset = (record_after_wake_sec * EI_CLASSIFIER_FREQUENCY / EI_CLASSIFIER_SLICE_SIZE - record_remaining_slices) 
-                                * EI_CLASSIFIER_SLICE_SIZE * sizeof(int16_t);
-                memcpy(voice_client_buffer + offset, classifier_slice_buffer, EI_CLASSIFIER_SLICE_SIZE * sizeof(int16_t));
-                record_remaining_slices--;
-                
-                if (record_remaining_slices == 0) {
-                    // Recording complete - send to server asynchronously
-                    printf("[VoiceClient] Recording complete, sending to server...\n");
-                    
-                    // Write to temp file for debugging
-                    FILE* tmp = fopen("/tmp/voice_client_audio.raw", "wb");
-                    if (tmp) {
-                        fwrite(voice_client_buffer, 1, voice_client_buffer_size, tmp);
-                        fclose(tmp);
-                    }
-                    
-                    // Copy buffer data before freeing (thread will use it)
-                    uint8_t* buffer_copy = (uint8_t*)malloc(voice_client_buffer_size);
-                    if (buffer_copy) {
-                        memcpy(buffer_copy, voice_client_buffer, voice_client_buffer_size);
-                        size_t buffer_size_copy = voice_client_buffer_size;
-                        
-                        // Check if a transmission is already in progress - if so, skip
-                        bool expected = false;
-                        if (g_ws_thread_running.compare_exchange_strong(expected, true)) {
-                            // Send audio via WebSocket (async - does not block main thread)
-                            std::string device_id_copy = ws_device_id;
-                            std::thread ws_thread([buffer_copy, buffer_size_copy, device_id_copy]() {
-                                WsResult ws_result = ws_send_audio(buffer_copy, buffer_size_copy, 0.9f, device_id_copy);
-                                if (ws_result.success) {
-                                    printf("[VoiceClient] Audio sent successfully!\n");
-                                } else {
-                                    printf("[VoiceClient] Audio send failed\n");
-                                }
-                                g_ws_thread_running.store(false);
-                                free(buffer_copy);
-                            });
-                            ws_thread.detach();
-                        } else {
-                            // Another transmission in progress, skip this one
-                            printf("[VoiceClient] Skipping - transmission in progress\n");
-                            free(buffer_copy);
-                        }
-                    }
-                    
-                    free(voice_client_buffer);
-                    voice_client_buffer = nullptr;
+                slices_sent = 0;
+                g_stream_silence_slices = 0;
+                session_device_id = ws_device_id;
+
+                bool expected = false;
+                if (!g_ws_thread_running.compare_exchange_strong(expected, true)) {
+                    // Another transmission in progress, drop this wake
+                    printf("[VoiceClient] Skipping - transmission in progress\n");
                     voice_client_triggered = false;
+                    record_remaining_slices = 0;
+                } else {
+                    float conf = g_wake_confidence.load();
+                    int total_samples = total_slices * EI_CLASSIFIER_SLICE_SIZE;
+                    if (!ws_session_begin(conf, total_samples, session_device_id)) {
+                        printf("[VoiceClient] Failed to open streaming session\n");
+                        g_ws_thread_running.store(false);
+                        voice_client_triggered = false;
+                        record_remaining_slices = 0;
+                    } else {
+                        printf("[VoiceClient] Streaming %d slices (up to %d s, early-end on %d silent slices)...\n",
+                               total_slices, record_after_wake_sec, STREAM_VAD_SILENCE_SLICES);
+                    }
+                }
+            }
+
+            if (record_remaining_slices > 0) {
+                // Stream this slice's PCM as a binary frame
+                if (ws_session_send_audio((const uint8_t*)classifier_slice_buffer,
+                                          EI_CLASSIFIER_SLICE_SIZE * sizeof(int16_t))) {
+                    slices_sent++;
+                } else {
+                    printf("[VoiceClient] Stream send failed, aborting\n");
+                    ws_session_abort();
+                    g_ws_thread_running.store(false);
+                    voice_client_triggered = false;
+                    record_remaining_slices = 0;
+                }
+
+                // Trailing-silence detection (skip until we have a minimum
+                // amount of audio, so wake-word tail doesn't trigger early end)
+                // ponytail: RMS-only trailing silence, swap to MAE+ZCR if
+                // noise (fan/hum) keeps RMS above threshold in silence
+                if (slices_sent > STREAM_VAD_MIN_SLICES) {
+                    if (last_vad_rms < vad_rms_threshold) {
+                        g_stream_silence_slices++;
+                    } else {
+                        g_stream_silence_slices = 0;
+                    }
+                }
+
+                record_remaining_slices--;
+
+                bool early_end = (slices_sent > STREAM_VAD_MIN_SLICES) &&
+                                 (g_stream_silence_slices >= STREAM_VAD_SILENCE_SLICES);
+                bool max_reached = (record_remaining_slices == 0);
+
+                if (early_end || max_reached) {
+                    if (early_end) {
+                        printf("[VoiceClient] Trailing silence detected, ending early after %d slices\n",
+                               slices_sent);
+                    } else {
+                        printf("[VoiceClient] Max duration reached, ending stream after %d slices\n",
+                               slices_sent);
+                    }
+
+                    // End on a detached thread so the server's slower-than-us
+                    // Whisper+LLM pipeline doesn't stall audio capture.
+                    std::string dev = session_device_id;
+                    std::thread end_thread([dev]() {
+                        WsResult ws_result = ws_session_end();
+                        if (ws_result.success) {
+                            printf("[VoiceClient] Audio sent successfully!\n");
+                        } else {
+                            printf("[VoiceClient] Audio send failed\n");
+                        }
+                        g_ws_thread_running.store(false);
+                    });
+                    end_thread.detach();
+
+                    voice_client_triggered = false;
+                    record_remaining_slices = 0;
                 }
             }
         }
