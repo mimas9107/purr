@@ -131,18 +131,31 @@ static bool use_voice_client = false;
 static int record_after_wake_sec = 3;
 static bool voice_client_triggered = false;
 
-// Async mode: track if a transmission is in progress
-static std::atomic<bool> g_ws_thread_running{false};
+// Async mode: track if a stream session is in progress
+static std::atomic<bool> g_ws_streaming{false};
 
 // Latest wake word confidence (read by the streaming sender)
 static std::atomic<float> g_wake_confidence{0.0f};
 
-// Streaming VAD: how many consecutive below-threshold slices we tolerate
-// before ending the stream early. At 16kHz / EI_CLASSIFIER_SLICE_SIZE slices
-// per second, a slice is ~16-32ms. 12 slices ≈ 300-400ms of trailing silence.
-static int g_stream_silence_slices = 0;
-static const int STREAM_VAD_SILENCE_SLICES = 12;
-static const int STREAM_VAD_MIN_SLICES     = 6;   // ~200ms minimum before early-end is allowed
+// Debug replay mode: feed recorded WAVs (known answer) through the same
+// VAD + classifier + streaming pipeline instead of the microphone.
+static bool g_replay_mode = false;
+static bool g_replay_finished = false;
+static std::string g_replay_wake_file;
+static std::string g_replay_cmd_file;
+static std::vector<int16_t> g_replay_wake_pcm;  // 16 kHz mono after load
+static std::vector<int16_t> g_replay_cmd_pcm;
+static size_t g_replay_wake_pos = 0;
+static size_t g_replay_cmd_pos = 0;
+
+// Streaming VAD (MAE + ZCR) - aligned with ESP32 firmware v0.9.0.
+// Each 4000-sample slice is sent as STREAM_CHUNK_SAMPLES-sample binary
+// frames, so the silence window matches the ESP32 (1024 samples @ 64ms).
+static const int    STREAM_CHUNK_SAMPLES     = 1000;
+static const float  STREAM_VAD_MAE_THRESHOLD = 800.0f;  // int16 abs mean
+static const float  STREAM_VAD_ZCR_THRESHOLD = 0.10f;   // zero-crossing ratio
+static const int    STREAM_VAD_MIN_FRAMES    = 10;      // ~640ms min before early-end
+static const int    STREAM_VAD_SILENCE_FRAMES = 3;      // ~192ms trailing silence
 
 // libalsa state
 static snd_pcm_t *capture_handle;
@@ -452,6 +465,32 @@ static bool detect_voice_vad(int16_t *buffer, size_t length, float *rms_out, flo
 }
 
 /**
+ * MAE + ZCR in-place silence detection, mirroring the ESP32 firmware's
+ * AudioStreamer::is_silence_. No allocation; works on any int16 chunk.
+ */
+static bool is_stream_silence(const int16_t *buf, size_t length) {
+    if (length == 0) return true;
+
+    // MAE (Mean Absolute Energy)
+    int64_t sum_abs = 0;
+    for (size_t i = 0; i < length; i++) {
+        sum_abs += (buf[i] >= 0) ? (int64_t)buf[i] : -(int64_t)buf[i];
+    }
+    float mae = (float)sum_abs / (float)length;
+
+    // ZCR (Zero Crossing Rate)
+    int zcr_count = 0;
+    for (size_t i = 1; i < length; i++) {
+        if ((buf[i - 1] >= 0) != (buf[i] >= 0)) {
+            zcr_count++;
+        }
+    }
+    float zcr = (float)zcr_count / (float)length;
+
+    return (mae < STREAM_VAD_MAE_THRESHOLD) && (zcr < STREAM_VAD_ZCR_THRESHOLD);
+}
+
+/**
  * Classify the current buffer
  */
 void classify_current_buffer() {
@@ -546,13 +585,139 @@ void classify_current_buffer() {
             // Trigger voice client if enabled
             if (use_voice_client && !voice_client_triggered) {
                 voice_client_triggered = true;
-                g_stream_silence_slices = 0;
                 printf("[%6.2fs] Starting post-wake recording (up to %d seconds, early-end on silence)...\n",
                        (float)slice_counter * EI_CLASSIFIER_SLICE_SIZE / (float)EI_CLASSIFIER_FREQUENCY,
                        record_after_wake_sec);
             }
         }
     }
+}
+
+/**
+ * @brief      Debug replay: decode a 16-bit PCM WAV (any rate, 1+ channels)
+ *             to 16 kHz mono int16 for the classifier/streaming pipeline.
+ */
+static bool load_wav_pcm16(const char *path, std::vector<int16_t> &out) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "[Replay] Cannot open %s\n", path);
+        return false;
+    }
+
+    uint8_t hdr[12];
+    if (fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr) ||
+        memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WAVE", 4) != 0) {
+        fprintf(stderr, "[Replay] %s: not a RIFF/WAVE file\n", path);
+        fclose(f);
+        return false;
+    }
+
+    uint16_t fmt_tag = 0, channels = 0, bits = 0;
+    uint32_t rate = 0;
+    std::vector<int16_t> pcm;
+
+    uint8_t ch[8];
+    while (fread(ch, 1, sizeof(ch), f) == sizeof(ch)) {
+        uint32_t size = (uint32_t)ch[4] | ((uint32_t)ch[5] << 8) |
+                        ((uint32_t)ch[6] << 16) | ((uint32_t)ch[7] << 24);
+        if (memcmp(ch, "fmt ", 4) == 0) {
+            uint8_t fmt[16];
+            if (fread(fmt, 1, sizeof(fmt), f) != sizeof(fmt)) {
+                fclose(f);
+                return false;
+            }
+            fseek(f, (long)size - (long)sizeof(fmt), SEEK_CUR);
+            fmt_tag  = (uint16_t)(fmt[0] | (fmt[1] << 8));
+            channels = (uint16_t)(fmt[2] | (fmt[3] << 8));
+            rate     = (uint32_t)fmt[4] | ((uint32_t)fmt[5] << 8) |
+                       ((uint32_t)fmt[6] << 16) | ((uint32_t)fmt[7] << 24);
+            bits     = (uint16_t)(fmt[14] | (fmt[15] << 8));
+        } else if (memcmp(ch, "data", 4) == 0) {
+            pcm.resize(size / 2);
+            pcm.resize(fread(pcm.data(), 2, pcm.size(), f));
+            break;  // ignore chunks after data
+        } else {
+            fseek(f, (long)size, SEEK_CUR);
+        }
+    }
+    fclose(f);
+
+    if (fmt_tag != 1) { fprintf(stderr, "[Replay] %s: only PCM (fmt=1) supported\n", path); return false; }
+    if (bits != 16)   { fprintf(stderr, "[Replay] %s: only 16-bit PCM supported (got %u)\n", path, bits); return false; }
+    if (channels == 0 || rate == 0 || pcm.empty()) {
+        fprintf(stderr, "[Replay] %s: empty audio\n", path);
+        return false;
+    }
+
+    // Downmix to mono (average across channels)
+    std::vector<int16_t> mono;
+    if (channels == 1) {
+        mono = std::move(pcm);
+    } else {
+        size_t frames = pcm.size() / channels;
+        mono.resize(frames);
+        for (size_t i = 0; i < frames; i++) {
+            int32_t sum = 0;
+            for (uint16_t c = 0; c < channels; c++) sum += pcm[i * channels + c];
+            mono[i] = (int16_t)(sum / (int32_t)channels);
+        }
+    }
+
+    // Resample to 16 kHz (linear interpolation) if needed
+    if (rate == EI_CLASSIFIER_FREQUENCY) {
+        out = std::move(mono);
+    } else {
+        double ratio = (double)EI_CLASSIFIER_FREQUENCY / (double)rate;
+        out.resize((size_t)((double)mono.size() * ratio));
+        for (size_t i = 0; i < out.size(); i++) {
+            double pos = (double)i / ratio;
+            size_t i0 = (size_t)pos;
+            size_t i1 = (i0 + 1 < mono.size()) ? i0 + 1 : i0;
+            double frac = pos - (double)i0;
+            double v = (double)mono[i0] * (1.0 - frac) + (double)mono[i1] * frac;
+            out[i] = (int16_t)(v > 32767.0 ? 32767.0 : (v < -32768.0 ? -32768.0 : v));
+        }
+    }
+    return true;
+}
+
+/**
+ * @brief      Self-check for the WAV loader: write a synthetic 48 kHz stereo
+ *             sine, read it back, assert we get 16 kHz mono with a sane peak.
+ */
+static int replay_selftest() {
+    const uint32_t RATE = 48000, CH = 2, BITS = 16;
+    const uint32_t NSAMPLES = RATE;  // 1 second
+    const char *path = "/tmp/purr_replay_selftest.wav";
+
+    FILE *f = fopen(path, "wb");
+    if (!f) { fprintf(stderr, "[Replay] selftest: cannot write %s\n", path); return 1; }
+    auto put = [&](const void *p, size_t n) { fwrite(p, 1, n, f); };
+    auto put32 = [&](uint32_t v) { uint8_t b[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)}; put(b, 4); };
+    auto put16 = [&](uint16_t v) { uint8_t b[2] = {(uint8_t)v, (uint8_t)(v >> 8)}; put(b, 2); };
+
+    put("RIFF", 4); put32(36 + NSAMPLES * CH * (BITS / 8)); put("WAVE", 4);
+    put("fmt ", 4); put32(16); put16(1); put16(CH); put32(RATE);
+    put32(RATE * CH * (BITS / 8)); put16(CH * (BITS / 8)); put16(BITS);
+    put("data", 4); put32(NSAMPLES * CH * (BITS / 8));
+    for (uint32_t i = 0; i < NSAMPLES; i++) {
+        int16_t s = (int16_t)(sin(2.0 * M_PI * 1000.0 * (double)i / RATE) * 20000.0);
+        for (uint16_t c = 0; c < CH; c++) put16((uint16_t)s);
+    }
+    fclose(f);
+
+    std::vector<int16_t> out;
+    if (!load_wav_pcm16(path, out)) { fprintf(stderr, "[Replay] selftest: load failed\n"); return 1; }
+    if (out.size() != EI_CLASSIFIER_FREQUENCY) {
+        fprintf(stderr, "[Replay] selftest: expected %u samples, got %zu\n",
+                (unsigned)EI_CLASSIFIER_FREQUENCY, out.size());
+        return 1;
+    }
+    long peak = 0;
+    for (int16_t s : out) { long a = (s < 0) ? -(long)s : (long)s; if (a > peak) peak = a; }
+    if (peak < 1000) { fprintf(stderr, "[Replay] selftest: peak too small (%ld)\n", peak); return 1; }
+    printf("[Replay] selftest OK (%zu samples, peak %ld)\n", out.size(), peak);
+    return 0;
 }
 
 /**
@@ -596,6 +761,11 @@ int main(int argc, char **argv)
         printf("Voice client options:\n");
         printf("  --voice-client     Enable voice client (send audio to server after wake)\n");
         printf("  --record-duration <sec> Recording duration after wake (default: 3 seconds)\n");
+        printf("\n");
+        printf("Debug replay options (no microphone needed; <device> is ignored):\n");
+        printf("  --debug-replay <wake.wav>  Replay a recorded wake word; implies --voice-client\n");
+        printf("  --debug-command <cmd.wav>  Command phrase to stream after wake (16-bit PCM WAV)\n");
+        printf("  --replay-selftest          Verify the WAV loader/resampler, then exit\n");
         printf("\n");
         printf("Example:\n");
         printf("  %s plughw:1,7 --wake-label heymiaomiao --wake-threshold 0.85\n", argv[0]);
@@ -664,15 +834,37 @@ int main(int argc, char **argv)
             record_after_wake_sec = atoi(argv[++ix]);
             printf("Record duration after wake: %d seconds\n", record_after_wake_sec);
         }
+        else if (strcmp(argv[ix], "--debug-replay") == 0 && ix + 1 < argc) {
+            g_replay_mode = true;
+            use_voice_client = true;  // replay needs the streaming client
+            g_replay_wake_file = argv[++ix];
+            printf("Debug replay: %s (implies --voice-client)\n", g_replay_wake_file.c_str());
+        }
+        else if (strcmp(argv[ix], "--debug-command") == 0 && ix + 1 < argc) {
+            g_replay_cmd_file = argv[++ix];
+            printf("Debug command file: %s\n", g_replay_cmd_file.c_str());
+        }
+        else if (strcmp(argv[ix], "--replay-selftest") == 0) {
+            return replay_selftest();
+        }
     }
 
 
     // Initialize WebSocket client if voice client is enabled
     if (use_voice_client) {
-        ws_client_init(ws_server_url);
+        ws_client_init(ws_server_url, ws_device_id);
     }
 
-    if (init_alsa(use_debug) != 0) {
+    // Debug replay: load the known-answer WAVs (no microphone needed)
+    if (g_replay_mode) {
+        if (!load_wav_pcm16(g_replay_wake_file.c_str(), g_replay_wake_pcm)) exit(1);
+        if (!g_replay_cmd_file.empty() &&
+            !load_wav_pcm16(g_replay_cmd_file.c_str(), g_replay_cmd_pcm)) exit(1);
+        printf("[Replay] Loaded wake %zu samples, command %zu samples (16k mono)\n",
+               g_replay_wake_pcm.size(), g_replay_cmd_pcm.size());
+    }
+
+    if (!g_replay_mode && init_alsa(use_debug) != 0) {
         exit(1);
     }
 
@@ -682,7 +874,7 @@ int main(int argc, char **argv)
         use_fft_vad = false;
     }
 
-    ::signal(SIGINT, close_alsa);
+    if (!g_replay_mode) ::signal(SIGINT, close_alsa);
 
     run_classifier_init();
 
@@ -713,7 +905,7 @@ int main(int argc, char **argv)
     printf("Wake word: '%s' (threshold: %.2f)\n\n", wake_label, wake_threshold);
 
     // Adaptive VAD calibration
-    if (use_adaptive_vad) {
+    if (!g_replay_mode && use_adaptive_vad) {
         printf("Calibrating adaptive VAD (please remain silent for 3 seconds)...\n");
         float calibration_sum = 0.0f;
         for (uint32_t i = 0; i < ADAPTIVE_CALIBRATION_COUNT; i++) {
@@ -737,7 +929,7 @@ int main(int argc, char **argv)
     }
 
     // SNR VAD initialization
-    if (use_snr_vad) {
+    if (!g_replay_mode && use_snr_vad) {
         printf("Calibrating SNR VAD (measuring noise floor for 2 seconds)...\n");
         float calibration_sum = 0.0f;
         for (uint32_t i = 0; i < 50; i++) {
@@ -755,20 +947,51 @@ int main(int argc, char **argv)
     }
 
     while (1) {
-        int x = snd_pcm_readi(capture_handle, classifier_slice_buffer, EI_CLASSIFIER_SLICE_SIZE);
-        if (x != EI_CLASSIFIER_SLICE_SIZE) {
-            // Handle recoverable ALSA errors (buffer underrun/overrun)
-            if (x == -EPIPE) {
-                snd_pcm_drop(capture_handle);
-                snd_pcm_prepare(capture_handle);
-                continue;
-            } else if (x == -EAGAIN) {
-                usleep(1000);
-                continue;
+        if (g_replay_finished) break;
+
+        // Feed the next slice: live ALSA capture or debug-replay WAV.
+        if (g_replay_mode) {
+            if (!voice_client_triggered) {
+                if (g_replay_wake_pos + EI_CLASSIFIER_SLICE_SIZE > g_replay_wake_pcm.size()) {
+                    printf("[Replay] Wake file exhausted (%zu samples) without wake detection\n",
+                           g_replay_wake_pcm.size());
+                    break;
+                }
+                memcpy(classifier_slice_buffer,
+                       g_replay_wake_pcm.data() + g_replay_wake_pos,
+                       EI_CLASSIFIER_SLICE_SIZE * sizeof(int16_t));
+                g_replay_wake_pos += EI_CLASSIFIER_SLICE_SIZE;
+            } else {
+                // Wake passed: stream the command file (zero-padded last slice).
+                if (g_replay_cmd_pos >= g_replay_cmd_pcm.size()) {
+                    printf("[Replay] Command file exhausted, stopping\n");
+                    break;
+                }
+                size_t n = g_replay_cmd_pcm.size() - g_replay_cmd_pos;
+                if (n > EI_CLASSIFIER_SLICE_SIZE) n = EI_CLASSIFIER_SLICE_SIZE;
+                memcpy(classifier_slice_buffer, g_replay_cmd_pcm.data() + g_replay_cmd_pos,
+                       n * sizeof(int16_t));
+                if (n < EI_CLASSIFIER_SLICE_SIZE)
+                    memset(classifier_slice_buffer + n, 0,
+                           (EI_CLASSIFIER_SLICE_SIZE - n) * sizeof(int16_t));
+                g_replay_cmd_pos += n;
             }
-            printf("Failed to read audio data (%d)\n", x);
-            deinit_fft_vad();
-            return 1;
+        } else {
+            int x = snd_pcm_readi(capture_handle, classifier_slice_buffer, EI_CLASSIFIER_SLICE_SIZE);
+            if (x != EI_CLASSIFIER_SLICE_SIZE) {
+                // Handle recoverable ALSA errors (buffer underrun/overrun)
+                if (x == -EPIPE) {
+                    snd_pcm_drop(capture_handle);
+                    snd_pcm_prepare(capture_handle);
+                    continue;
+                } else if (x == -EAGAIN) {
+                    usleep(1000);
+                    continue;
+                }
+                printf("Failed to read audio data (%d)\n", x);
+                deinit_fft_vad();
+                return 1;
+            }
         }
 
         // Apply software gain if enabled
@@ -815,94 +1038,110 @@ int main(int argc, char **argv)
         // Handle voice client: stream live PCM chunks to the server
         if (use_voice_client && voice_client_triggered) {
             static int record_remaining_slices = 0;
-            static int slices_sent = 0;
-            static std::string session_device_id;
+            static int frame_count = 0;
+            static int silence_frames = 0;
 
             if (record_remaining_slices == 0) {
                 // First slice of a new session: open the streaming connection.
-                int total_slices = record_after_wake_sec * EI_CLASSIFIER_FREQUENCY / EI_CLASSIFIER_SLICE_SIZE;
+                int total_slices;
+                if (g_replay_mode) {
+                    // Wake-detection slice + command file (zero-padded to slices).
+                    total_slices = 1 + (int)((g_replay_cmd_pcm.size() + EI_CLASSIFIER_SLICE_SIZE - 1)
+                                             / EI_CLASSIFIER_SLICE_SIZE);
+                } else {
+                    total_slices = record_after_wake_sec * EI_CLASSIFIER_FREQUENCY
+                                   / EI_CLASSIFIER_SLICE_SIZE;
+                }
                 record_remaining_slices = total_slices;
-                slices_sent = 0;
-                g_stream_silence_slices = 0;
-                session_device_id = ws_device_id;
+                frame_count = 0;
+                silence_frames = 0;
 
                 bool expected = false;
-                if (!g_ws_thread_running.compare_exchange_strong(expected, true)) {
-                    // Another transmission in progress, drop this wake
-                    printf("[VoiceClient] Skipping - transmission in progress\n");
+                if (!g_ws_streaming.compare_exchange_strong(expected, true)) {
+                    // Another session in progress, drop this wake
+                    printf("[VoiceClient] Skipping - stream in progress\n");
                     voice_client_triggered = false;
                     record_remaining_slices = 0;
                 } else {
                     float conf = g_wake_confidence.load();
                     int total_samples = total_slices * EI_CLASSIFIER_SLICE_SIZE;
-                    if (!ws_session_begin(conf, total_samples, session_device_id)) {
+                    if (!ws_session_begin(conf, total_samples)) {
                         printf("[VoiceClient] Failed to open streaming session\n");
-                        g_ws_thread_running.store(false);
+                        g_ws_streaming.store(false);
                         voice_client_triggered = false;
                         record_remaining_slices = 0;
                     } else {
-                        printf("[VoiceClient] Streaming %d slices (up to %d s, early-end on %d silent slices)...\n",
-                               total_slices, record_after_wake_sec, STREAM_VAD_SILENCE_SLICES);
+                        printf("[VoiceClient] Streaming %d slices (replay=%s, early-end on %d silent frames)...\n",
+                               total_slices, g_replay_mode ? "yes" : "no", STREAM_VAD_SILENCE_FRAMES);
                     }
                 }
             }
 
             if (record_remaining_slices > 0) {
-                // Stream this slice's PCM as a binary frame
-                if (ws_session_send_audio((const uint8_t*)classifier_slice_buffer,
-                                          EI_CLASSIFIER_SLICE_SIZE * sizeof(int16_t))) {
-                    slices_sent++;
-                } else {
+                // Send this slice as STREAM_CHUNK_SAMPLES-sample binary frames
+                // so MAE+ZCR silence detection (~64ms/frame) matches the ESP32.
+                const int16_t *p = classifier_slice_buffer;
+                size_t remaining = EI_CLASSIFIER_SLICE_SIZE;
+                bool send_ok = true;
+                bool early_end = false;
+
+                while (remaining > 0) {
+                    size_t n = (remaining > (size_t)STREAM_CHUNK_SAMPLES)
+                                   ? (size_t)STREAM_CHUNK_SAMPLES : remaining;
+                    if (!ws_session_send_audio((const uint8_t*)p, n * sizeof(int16_t))) {
+                        send_ok = false;
+                        break;
+                    }
+                    p += n;
+                    remaining -= n;
+                    frame_count++;
+
+                    // Minimum-frame protection: no early-end before ~640ms,
+                    // so the wake-word tail can't truncate the stream.
+                    if (frame_count < STREAM_VAD_MIN_FRAMES) continue;
+
+                    // Replay runs to the end of the file: known answer, no silence cut.
+                    if (g_replay_mode) continue;
+
+                    if (is_stream_silence(p - n, n)) {
+                        silence_frames++;
+                    } else {
+                        silence_frames = 0;
+                    }
+                    if (silence_frames >= STREAM_VAD_SILENCE_FRAMES) {
+                        early_end = true;
+                        break;
+                    }
+                }
+
+                if (!send_ok) {
                     printf("[VoiceClient] Stream send failed, aborting\n");
                     ws_session_abort();
-                    g_ws_thread_running.store(false);
+                    g_ws_streaming.store(false);
                     voice_client_triggered = false;
                     record_remaining_slices = 0;
-                }
+                } else {
+                    record_remaining_slices--;
 
-                // Trailing-silence detection (skip until we have a minimum
-                // amount of audio, so wake-word tail doesn't trigger early end)
-                // ponytail: RMS-only trailing silence, swap to MAE+ZCR if
-                // noise (fan/hum) keeps RMS above threshold in silence
-                if (slices_sent > STREAM_VAD_MIN_SLICES) {
-                    if (last_vad_rms < vad_rms_threshold) {
-                        g_stream_silence_slices++;
-                    } else {
-                        g_stream_silence_slices = 0;
-                    }
-                }
+                    bool max_reached = (record_remaining_slices == 0);
 
-                record_remaining_slices--;
-
-                bool early_end = (slices_sent > STREAM_VAD_MIN_SLICES) &&
-                                 (g_stream_silence_slices >= STREAM_VAD_SILENCE_SLICES);
-                bool max_reached = (record_remaining_slices == 0);
-
-                if (early_end || max_reached) {
-                    if (early_end) {
-                        printf("[VoiceClient] Trailing silence detected, ending early after %d slices\n",
-                               slices_sent);
-                    } else {
-                        printf("[VoiceClient] Max duration reached, ending stream after %d slices\n",
-                               slices_sent);
+                    if (max_reached) {
+                        printf("[VoiceClient] Max duration reached, ending stream after %d frames\n",
+                               frame_count);
+                    } else if (early_end) {
+                        printf("[VoiceClient] Trailing silence detected, ending early after %d frames\n",
+                               frame_count);
                     }
 
-                    // End on a detached thread so the server's slower-than-us
-                    // Whisper+LLM pipeline doesn't stall audio capture.
-                    std::string dev = session_device_id;
-                    std::thread end_thread([dev]() {
-                        WsResult ws_result = ws_session_end();
-                        if (ws_result.success) {
-                            printf("[VoiceClient] Audio sent successfully!\n");
-                        } else {
-                            printf("[VoiceClient] Audio send failed\n");
-                        }
-                        g_ws_thread_running.store(false);
-                    });
-                    end_thread.detach();
-
-                    voice_client_triggered = false;
-                    record_remaining_slices = 0;
+                    if (early_end || max_reached) {
+                        // early -> audio_end marker; max -> server finalizes
+                        // via expected_bytes (never both, avoids double process).
+                        ws_session_end(early_end && !max_reached);
+                        g_ws_streaming.store(false);
+                        voice_client_triggered = false;
+                        record_remaining_slices = 0;
+                        if (g_replay_mode) g_replay_finished = true;
+                    }
                 }
             }
         }
@@ -910,6 +1149,10 @@ int main(int argc, char **argv)
         slice_counter++;
     }
 
+    if (g_replay_mode) {
+        ws_client_cleanup();
+        return 0;
+    }
     close_alsa(0);
 }
 

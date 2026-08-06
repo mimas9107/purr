@@ -2,14 +2,41 @@
 name:          "CHANGELOG.md"
 description:   "專案變更日誌"
 created_date:  "2026/03/18 12:00:00"
-modified_date: "2026/08/05 10:00:00"
-project_version: "1.4.0"
-document_version: "1.0.0"
+modified_date: "2026/08/06 11:17:00"
+project_version: "1.5.0"
+document_version: "1.0.1"
 agent_sign: ['human/name', 'opencode/current_agent']
 ---
 # 變更日誌
 
 本專案的所有重要變更都會記錄在此文件中。
+
+## [1.5.0] - 2026-08-06
+### 串流 VAD 重寫（對齊 ESP32 firmware v0.9.0）
+- **MAE+ZCR 靜音偵測**：捨棄既有 RMS 尾部靜音計數，改用 Mean Absolute Energy + Zero Crossing Rate，與 ESP32 `AudioStreamer::is_silence_` 同構（`is_stream_silence()`）。
+- **幀長重構**：每個 slice（4000 samples）改以 `STREAM_CHUNK_SAMPLES=1000`（≈62.5ms）的 binary frame 送出，靜音判定粒度對齊 ESP32（1024 samples @ 64ms）。
+- **參數**：`STREAM_VAD_MAE_THRESHOLD=800`（int16 絕對平均）、`STREAM_VAD_ZCR_THRESHOLD=0.10`、最小保護 `STREAM_VAD_MIN_FRAMES=10`（≈640ms，防喚醒詞尾音截斷）、早結束 `STREAM_VAD_SILENCE_FRAMES=3`（≈192ms）。
+
+### WebSocket 客戶端重寫（長連線，對齊 ESP32）
+- **單一持久連線**：從「每次喚醒新建/關閉連線」改為一條長連線跨多個喚醒 session 重複使用，與 ESP32 firmware 行為一致；斷線時於下次 `ws_session_begin()` 自動重連。
+- **有界連線等待**：`CONNECT_TIMEOUT_MS=3000`，握手失敗為非致命，下次 session 重試。
+- **keep-alive**：`setPingInterval(5)`（對齊 ESP32 `ping_interval_sec=5`）。
+- **非同步回應**：伺服器回應在 I/O 執行緒消費並 log，capture loop 永不等待回應而阻塞（移除 `std::promise/future`）。
+- **`audio_end` 語意明確化**：`ws_session_end(early_end)` — 僅 VAD 早結束時送 `audio_end`；達最大時長不送 marker，由伺服器依 `audio_start` 的 `expected_bytes` 收尾。
+- **API 簡化**：移除 `WsResult` 與一次性 `ws_send_audio()`；`ws_session_begin` 改帶 `(confidence, total_samples)`（device_id 移入 `ws_client_init`），新增 `ws_client_is_connected()`。
+
+### Debug replay 測試模式（不需麥克風）
+- **`--debug-replay <wake.wav>`**：以已知答案 WAV 餵入 VAD+classifier+串流全鏈路（隱含 `--voice-client`）；跳過 ALSA 初始化、adaptive/SNR VAD 校準與 signal handler。
+- **`--debug-command <cmd.wav>`**：喚醒偵測後串流指令檔（最後一 slice 補零）。
+- **`--replay-selftest`**：`load_wav_pcm16()` 自我檢查（48kHz 立體正弦 → 16kHz 單聲道驗證）。
+- **`load_wav_pcm16()`**：PCM16 WAV 讀取，任意取樣率線性重採樣至 16kHz、多聲道 downmix。
+- **`run_replay_matrix.sh`**：3 條件（正確喚醒+正確指令 / 正確喚醒+噪音 / 錯誤喚醒+正確指令）× 門檻 × 重複次的矩陣測試；輸出 `replay_test_logs/summary.csv` + per-trial log。
+
+### 實驗結果（2026-08-06，660 trials，本機 esp-miao server）
+- **喚醒偵測**：正確喚醒於門檻 0.5–0.8 皆 100% TP（cond1 45/45、cond2 75/75）；錯誤喚醒 FP 隨門檻遞減：0.5→27/45、0.6→9/45、0.7 與 0.8→0/45。錯誤檔 `heymiaomiao.19`（score 0.58–0.67）與 `.31/.32`（≈0.53）為主要假喚醒來源，`.115/.116` 永不觸發。**建議操作點：0.7**（100% TP / 0 FP）。
+- **傳輸鏈路**：session 一旦建立，314/314 binary stream 於伺服器端 byte 完整（與 `expected_bytes` 完全對齊）— 連線即 100% 可靠。
+- **連線不穩根因**：連線失敗全部發生於 accept 之前（client 顯示 `Failed reading HTTP status line`），源自伺服器端 async handler 內**同步呼叫 `ollama.generate`** 阻塞 uvicorn 事件迴圈 2–8 秒（esp-miao `intent.py:118`），非本客戶端缺陷。
+- **附帶發現**：喚醒詞尾音會混入串流污染 ASR（如「打開動」「好」等幻聽），Whisper base 對 TTS 亦易幻聽。
 
 ## [1.4.0] - 2026-08-05
 ### 傳輸架構變更

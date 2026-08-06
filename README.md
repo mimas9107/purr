@@ -2,9 +2,9 @@
 name:          "README.md"
 description:   "ESP-MIAO 筆電語音客戶端專案說明"
 created_date:  "2026/03/18 12:00:00"
-modified_date: "2026/08/05 10:00:00"
-project_version: "1.4.0"
-document_version: "1.0.0"
+modified_date: "2026/08/06 11:17:00"
+project_version: "1.5.0"
+document_version: "1.0.1"
 agent_sign: ['human/name', 'opencode/current_agent']
 ---
 # ESP-MIAO 筆電語音客戶端: purr (取貓滿足的呼嚕叫聲)
@@ -59,6 +59,51 @@ make APP_AUDIO=1 -j4
 # - --voice-client = 啟用 WebSocket 傳送到 ESP-MIAO 伺服器
 ```
 
+### 命令列參數
+
+```bash
+./build/audio plughw:1,7 --voice-client [選項]
+
+選項：
+  --voice-client          啟用語音客戶端功能
+  --record-duration <N>   喚醒後錄音時長 (秒)
+
+Debug replay 選項（不需麥克風，<device> 參數會被忽略）：
+  --debug-replay <wake.wav>  以已知答案 WAV 重放喚醒詞；隱含 --voice-client
+  --debug-command <cmd.wav>  喚醒偵測後串流指令 WAV（16-bit PCM）
+  --replay-selftest          驗證 WAV 載入/重採樣器後結束
+```
+
+### Debug replay 測試
+
+不需麥克風即可對「VAD + classifier + 串流」全鏈路做已知答案驗證：
+
+```bash
+# 自檢：WAV 載入器（48kHz 立體正弦 → 16kHz 單聲道）
+./build/audio dummy --replay-selftest
+
+# 單次重放：喚醒詞 → 偵測 → 串流指令
+./build/audio dummy --debug-replay audio_test/wake/correct/heymiaomiao.1.wav \
+    --debug-command audio_test/cmd/correct/*.wav --wake-threshold 0.7
+```
+
+### 測試矩陣（run_replay_matrix.sh）
+
+三條件 × 門檻 × 重複次的矩陣測試，輸出 `replay_test_logs/summary.csv`：
+
+| 條件 | 喚醒 | 指令 | 預期 |
+|------|------|------|------|
+| 1 | 正確 | 正確指令 | 觸發 + 串流 |
+| 2 | 正確 | 噪音 | 觸發 + 串流 |
+| 3 | 錯誤 | 正確指令 | 不觸發 |
+
+```bash
+# 音檔放 audio_test/{wake/correct,wake/wrong,cmd/correct,cmd/noise}/*.wav
+THRESHOLDS="0.5 0.6 0.7 0.8" REPEATS=3 SLEEP_BETWEEN=3 ./run_replay_matrix.sh
+```
+
+環境變數：`BIN`(預設 ./build/audio)、`DATA`(預設 audio_test)、`LOG`(預設 replay_test_logs)、`THRESHOLDS`、`REPEATS`、`SLEEP_BETWEEN`（節流，避免灌爆伺服器）。
+
 ## 設定檔
 
 編輯 `config.json` 來設定：
@@ -76,26 +121,26 @@ make APP_AUDIO=1 -j4
 
 ## WebSocket 通訊協定
 
-### 連接模式：串流交易模式（Streaming Transaction Mode）
+### 連接模式：持久連線串流交易模式（Persistent Streaming Transaction Mode）
 
-本客戶端採用串流模式，與 esp-miao v0.9.0 對齊：
-- 每次喚醒建立新 WebSocket 連接
-- 喚醒後**邊錄邊送**：每個音訊 slice 立即以 binary frame 送出
-- 偵測到尾部靜音（≈300ms）即發送 `audio_end` 提前結束
-- 若語音未完，仍受 `--record-duration` 上限保護（預設 3 秒）
-- 結束後在背景等待伺服器回應（不阻塞音訊擷取）
+本客戶端與 ESP32 firmware 行為一致（esp-miao v0.9.0）：
+- **單一持久 WebSocket 連線**，跨多個喚醒 session 重複使用；斷線時於下次 session 自動重連
+- 喚醒後**邊錄邊送**：每個 slice 以 1000-sample binary frame 送出
+- 偵測到尾部靜音（MAE+ZCR，≈192ms）即發送 `audio_end` 提前結束
+- 若語音未完，仍受 `--record-duration` 上限保護（預設 3 秒）；達上限不送 `audio_end`，由伺服器依 `expected_bytes` 收尾
+- 伺服器回應非同步處理，capture loop 永不阻塞
 
 ### 傳輸流程
 
-1. **連線**：客戶端連線至 `ws://192.168.1.16:8000/ws/laptop_01`
+1. **連線**：啟動時建立並維持 `ws://192.168.1.16:8000/ws/laptop_01`（5 秒 ping keep-alive）
 2. **時間同步**：伺服器傳送 `time_sync` 訊息
 3. **喚醒後傳送**：
    - 客戶端傳送 `audio_start` 包含元資料（信心度為實際偵測值）
-   - 客戶端逐 slice 串流二進制 PCM 資料
-   - 連續尾部靜音 → 客戶端發送 `audio_end`（或達到最大時長）
+   - 客戶端逐 frame 串流二進制 PCM 資料
+   - 連續尾部靜音（MAE+ZCR）→ 客戶端發送 `audio_end`（或達到最大時長）
    - 伺服器使用 Faster Whisper 處理
-   - 伺服器回傳 `action` 動作回應
-4. **關閉**：客戶端主動關閉連接
+   - 伺服器回傳 `action` 動作回應（非同步 log）
+4. **結束**：session 關閉，連線保持以供下次喚醒
 
 ### 傳輸參數
 
@@ -103,21 +148,16 @@ make APP_AUDIO=1 -j4
 |------|--------|------|
 | 錄音時長上限 | 3 秒 | 可用 `--record-duration` 調整 |
 | 切片大小 | `EI_CLASSIFIER_SLICE_SIZE` 樣本 | 由 Edge Impulse 模型決定 |
-| 早結束靜音閾值 | 12 slices (≈ 300ms) | 連續低於 `vad.rms_threshold` |
-| 早結束最小保護 | 6 slices (≈ 200ms) | 避免喚醒詞尾音誤觸發 |
+| 傳輸幀長 | 1000 samples (≈ 62.5ms) | `STREAM_CHUNK_SAMPLES` |
+| MAE 靜音門檻 | 800 | int16 絕對平均 |
+| ZCR 靜音門檻 | 0.10 | 過零率 |
+| 早結束靜音幀數 | 3 frames (≈ 192ms) | 連續低於門檻 |
+| 早結束最小保護 | 10 frames (≈ 640ms) | 避免喚醒詞尾音誤觸發 |
+| 連線等待 | 3 秒 | 握手失敗非致命，下次 session 重試 |
 
 > **註**：自 1.3.0 起採用 `IXWebSocket`，不再需要應用層設定分塊傳輸，故移除了 `--chunk-size` 和 `--ws-wait` 設定。
 > **註**：自 1.4.0 起改為串流模式，並對齊 esp-miao v0.9.0 的 `audio_end` 早結束協議。
-
-### 命令列參數
-
-```bash
-./build/audio plughw:1,7 --voice-client [選項]
-
-選項：
-  --voice-client          啟用語音客戶端功能
-  --record-duration <N>   喚醒後錄音時長 (秒)
-```
+> **註**：自 1.5.0 起改為持久連線，串流 VAD 升級為 MAE+ZCR 並對齊 ESP32 幀粒度。
 
 ## VAD 實作历程
 
@@ -135,6 +175,7 @@ make APP_AUDIO=1 -j4
 | `config.json` | 設定檔 |
 | `voice_client.py` | Python 參考實作 |
 | `wakewords.sh` | 啟動腳本 |
+| `run_replay_matrix.sh` | Debug replay 測試矩陣腳本 |
 | `Makefile` | 編譯系統 |
 
 ## 疑難排解
@@ -146,6 +187,10 @@ make APP_AUDIO=1 -j4
 ### 多次喚醒後伺服器回應為「silence/noise」
 - **原因**：之前的 WebSocket 狀態不一致問題。
 - **解決**：1.3.0 完全重寫底層，每次發送會創建獨立 WebSocket instance，不再有狀態污染影響。
+
+### 喚醒偵測正常但串流連線失敗（`Failed reading HTTP status line` / connect timeout）
+- **原因（經 1.5.0 重放矩陣確認）**：伺服器 async WS handler 內同步呼叫 `ollama.generate`（esp-miao `intent.py:118`），阻塞 uvicorn 事件迴圈 2–8 秒，期間無法 accept 新連線；連線一經建立，傳輸即 100% 完整。
+- **解決**：本客戶端 1.5.0 已改為持久連線 + 有界等待，斷線自動重連；伺服器端需將 LLM 呼叫移出事件迴圈（丟入 executor），方根治。
 
 ### 伺服器未收到完整音訊
 - 檢查防火牆：`sudo ufw allow 8000/tcp`

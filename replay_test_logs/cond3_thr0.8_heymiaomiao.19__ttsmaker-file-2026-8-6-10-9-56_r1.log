@@ -1,0 +1,13 @@
+Debug replay: audio_test/wake/wrong/heymiaomiao.19.wav (implies --voice-client)
+Debug command file: audio_test/cmd/correct/ttsmaker-file-2026-8-6-10-9-56.wav
+[WebSocket] Init (url: ws://127.0.0.1:8000/ws/laptop_01, device: laptop_01)
+[WebSocket] Connect timeout after 3000 ms
+[Replay] Loaded wake 48000 samples, command 7798 samples (16k mono)
+VAD Configuration:
+  RMS threshold: 0.0100
+  Mode: FFT + RMS
+Wake word: 'heymiaomiao' (threshold: 0.80)
+
+[Replay] Wake file exhausted (48000 samples) without wake detection
+[WebSocket][11:02:49] ERROR: Failed reading HTTP status line from ws://127.0.0.1:8000/ws/laptop_01 (HTTP 0)
+[WebSocket] Cleaned up

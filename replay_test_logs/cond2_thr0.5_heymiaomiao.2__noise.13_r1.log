@@ -1,0 +1,20 @@
+Debug replay: audio_test/wake/correct/heymiaomiao.2.wav (implies --voice-client)
+Debug command file: audio_test/cmd/noise/noise.13.wav
+[WebSocket] Init (url: ws://127.0.0.1:8000/ws/laptop_01, device: laptop_01)
+[WebSocket] Connect timeout after 3000 ms
+[Replay] Loaded wake 48000 samples, command 48000 samples (16k mono)
+VAD Configuration:
+  RMS threshold: 0.0100
+  Mode: FFT + RMS
+Wake word: 'heymiaomiao' (threshold: 0.50)
+
+[  1.25s] Wake word detected: heymiaomiao (score=0.977, rms=0.1567, fft=42247.21)
+[  1.25s] Starting post-wake recording (up to 3 seconds, early-end on silence)...
+[WebSocket][10:40:49] ERROR: Failed reading HTTP status line from ws://127.0.0.1:8000/ws/laptop_01 (HTTP 0)
+[WebSocket] Connect timeout after 3000 ms
+[WebSocket] ERROR: not connected, cannot start session
+[VoiceClient] Failed to open streaming session
+[WebSocket][10:40:49] Connected
+[Replay] Wake file exhausted (48000 samples) without wake detection
+[WebSocket][10:40:49] Closed (code 1000)
+[WebSocket] Cleaned up

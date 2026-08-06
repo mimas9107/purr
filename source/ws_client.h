@@ -4,17 +4,21 @@
 /**
  * WebSocket Client Module for ESP-MIAO Audio Transmission
  *
- * Provides a clean C++ API for streaming PCM audio to the ESP-MIAO server
- * over WebSocket using IXWebSocket. Supports both:
- *   - One-shot batch send (legacy, simple)
- *   - Streaming send with early audio_end (matches esp-miao v0.9.0+)
+ * Wire behavior is aligned with the ESP32 firmware (esp-miao v0.9.0):
+ *   - ONE persistent WebSocket connection, reused across wake sessions.
+ *   - Per-wake session: audio_start (text) -> PCM binary frames -> audio_end.
+ *   - audio_end is sent ONLY on early (VAD silence) stop; when the max
+ *     duration is reached no marker is sent and the server finalizes the
+ *     stream from audio_start's total_samples/expected_bytes.
+ *   - Server replies are handled asynchronously (logged); the caller never
+ *     blocks waiting for a response, so the capture loop never stalls.
  *
- * Usage (streaming):
- *   ws_client_init("ws://192.168.1.16:8000/ws/laptop_01");
- *   if (ws_session_begin(0.9f, 48000, "laptop_01")) {
+ * Usage:
+ *   ws_client_init("ws://192.168.1.16:8000/ws/laptop_01", "laptop_01");
+ *   if (ws_session_begin(0.9f, 48000)) {
  *       ws_session_send_audio(chunk, chunk_size);
  *       ws_session_send_audio(chunk, chunk_size);
- *       ws_session_end();
+ *       ws_session_end(false);          // max duration reached
  *   }
  *   ws_client_cleanup();
  */
@@ -24,60 +28,44 @@
 #include <cstddef>
 
 /**
- * Result of a WebSocket audio transmission
+ * Initialize the module and open the persistent connection.
+ * Bounded wait for the handshake; a failure here is non-fatal - the next
+ * ws_session_begin() will retry the connection.
  */
-struct WsResult {
-    bool success;           // Whether the transmission completed successfully
-    std::string response;   // Server response JSON string (empty on failure)
-};
+void ws_client_init(const std::string& server_url, const std::string& device_id);
 
-/**
- * Initialize the WebSocket client module.
- * Must be called once before any send calls.
- */
-void ws_client_init(const std::string& server_url);
-
-/**
- * Cleanup the WebSocket client module.
- */
+/** Cleanup: close the persistent connection and free resources. */
 void ws_client_cleanup();
 
-/**
- * Send the full audio buffer in one shot (legacy/batch mode).
- * Creates a fresh WebSocket connection, sends audio_start + binary, waits
- * for response, closes. Blocks the caller.
- */
-WsResult ws_send_audio(const uint8_t* audio_data, size_t audio_size,
-                       float confidence, const std::string& device_id);
-
-// --- Streaming session API (v1.4.0+) ---
+/** Whether the persistent connection is currently established. */
+bool ws_client_is_connected();
 
 /**
- * Open a streaming session: connect, send audio_start, ready for chunks.
- * Blocks until connection is established (or fails).
+ * Open a streaming session: ensure the connection is up (reconnect if it
+ * dropped) and send audio_start. Does not block for a server response.
  *
- * @return true on success
+ * @return true when audio_start was accepted by the socket layer.
  */
-bool ws_session_begin(float confidence, int total_samples,
-                      const std::string& device_id);
+bool ws_session_begin(float confidence, int total_samples);
 
 /**
- * Stream one audio chunk (binary frame). Must be called after
- * a successful ws_session_begin() and before ws_session_end().
- * Thread affinity: same thread as ws_session_begin().
+ * Stream one PCM chunk as a binary frame.
+ * Must be called after a successful ws_session_begin() and before
+ * ws_session_end()/ws_session_abort(). Same thread as ws_session_begin().
  */
 bool ws_session_send_audio(const uint8_t* audio_data, size_t audio_size);
 
 /**
- * End the stream: send audio_end JSON, wait for server response, close.
- * Mirrors the batch-mode return value.
+ * Close the session.
+ *
+ * @param early_end true when the stream stopped early (VAD silence) -> an
+ *        audio_end JSON marker is sent, mirroring the ESP32 firmware.
+ *        false when the max duration was reached -> no marker is sent; the
+ *        server finalizes from expected_bytes. Never blocks.
  */
-WsResult ws_session_end();
+void ws_session_end(bool early_end);
 
-/**
- * Abort the current stream without waiting for a response.
- * Safe to call from a signal handler; uses ws.stop().
- */
+/** Abort the session without sending audio_end. Connection stays open. */
 void ws_session_abort();
 
 #endif // WS_CLIENT_H
