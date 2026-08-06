@@ -104,7 +104,6 @@ static bool ensure_connected() {
     while (std::chrono::steady_clock::now() < deadline) {
         ix::ReadyState st = g_ws->getReadyState();
         if (st == ix::ReadyState::Open) return true;
-        if (st == ix::ReadyState::Closed) break; // hard failure, retry next call
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     printf("[WebSocket] Connect timeout after %d ms\n", CONNECT_TIMEOUT_MS);

@@ -1,0 +1,19 @@
+Debug replay: audio_test/wake/wrong/heymiaomiao.32.wav (implies --voice-client)
+Debug command file: audio_test/cmd/correct/ttsmaker-file-2026-8-6-10-8-49.wav
+[WebSocket] Init (url: ws://127.0.0.1:8000/ws/laptop_01, device: laptop_01)
+[WebSocket] Connect timeout after 3000 ms
+[Replay] Loaded wake 48000 samples, command 27648 samples (16k mono)
+VAD Configuration:
+  RMS threshold: 0.0100
+  Mode: FFT + RMS
+Wake word: 'heymiaomiao' (threshold: 0.50)
+
+[WebSocket][12:33:26] Connected
+[  1.25s] Wake word detected: heymiaomiao (score=0.543, rms=0.0151, fft=2982.38)
+[  1.25s] Starting post-wake recording (up to 3 seconds, early-end on silence)...
+[WebSocket][12:33:26] Sent audio_start (32000 samples, conf 0.54)
+[VoiceClient] Streaming 8 slices (replay=yes, early-end on 3 silent frames)...
+[VoiceClient] Max duration reached, ending stream after 32 frames
+[WebSocket][12:33:26] Session ended (max duration, no audio_end)
+[WebSocket][12:33:26] Closed (code 1000)
+[WebSocket] Cleaned up

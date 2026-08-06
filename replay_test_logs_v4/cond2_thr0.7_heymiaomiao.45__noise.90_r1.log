@@ -1,0 +1,18 @@
+Debug replay: audio_test/wake/correct/heymiaomiao.45.wav (implies --voice-client)
+Debug command file: audio_test/cmd/noise/noise.90.wav
+[WebSocket] Init (url: ws://127.0.0.1:8000/ws/laptop_01, device: laptop_01)
+[WebSocket][13:06:10] Connected
+[Replay] Loaded wake 48000 samples, command 48000 samples (16k mono)
+VAD Configuration:
+  RMS threshold: 0.0100
+  Mode: FFT + RMS
+Wake word: 'heymiaomiao' (threshold: 0.70)
+
+[  1.00s] Wake word detected: heymiaomiao (score=0.781, rms=0.1053, fft=23377.60)
+[  1.00s] Starting post-wake recording (up to 3 seconds, early-end on silence)...
+[WebSocket][13:06:10] Sent audio_start (52000 samples, conf 0.78)
+[VoiceClient] Streaming 13 slices (replay=yes, early-end on 3 silent frames)...
+[VoiceClient] Max duration reached, ending stream after 52 frames
+[WebSocket][13:06:10] Session ended (max duration, no audio_end)
+[WebSocket][13:06:10] Closed (code 1000)
+[WebSocket] Cleaned up

@@ -2,14 +2,21 @@
 name:          "CHANGELOG.md"
 description:   "專案變更日誌"
 created_date:  "2026/03/18 12:00:00"
-modified_date: "2026/08/06 11:17:00"
-project_version: "1.5.0"
-document_version: "1.0.1"
+modified_date: "2026/08/06 13:45:00"
+project_version: "1.5.1"
+document_version: "1.0.2"
 agent_sign: ['human/name', 'opencode/current_agent']
 ---
 # 變更日誌
 
 本專案的所有重要變更都會記錄在此文件中。
+
+## [1.5.1] - 2026-08-06
+### WebSocket 連線 poll 競態修復
+- **根因**：`ensure_connected()`（`source/ws_client.cpp:88`）於 `start()` 後立即 poll `getReadyState()`，首次讀取可能為 IXWebSocket 的初始 `Closed`（I/O 執行緒尚未轉入 Connecting/Open）；原 `if (st == Closed) break` 讓 poll 立即跳出 → 誤印「Connect timeout after 3000 ms」（實際毫秒）並回傳失敗，但 socket 仍在背景連線。約 12% trial（78/660）的 session 連線因此被提早 abort，對應 server 端 78 個 `ConnectionClosedError`（accepted 但 TimeSync 送不出，後果非成因）。
+- **修正**：刪除 poll 的 `Closed` 即時中斷，改為真正等待至 `Open` 或 3 秒 deadline。
+- **驗證**（esp-miao v0.10.0, 本機, `SLEEP_BETWEEN=1` 高負載）：完整矩陣 660 trials 串流 **100%**（v1 43–69% → v2 84–87% → 1.5.1 100%）；0 session 失敗；server 0 例外；誤導 timeout log 全數消失；收尾 clean Close(1000)。喚醒偵測維持不變（cond3：27/9/0/0）。
+- **附**：esp-miao 已於 v0.10.0（commit `436d4ec`）將 LLM 呼叫移出事件迴圈並加入 garbage filter。完整報告見 `docs/2026-08-06-ws-connect-fix-report.md`。
 
 ## [1.5.0] - 2026-08-06
 ### 串流 VAD 重寫（對齊 ESP32 firmware v0.9.0）

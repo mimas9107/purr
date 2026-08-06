@@ -2,14 +2,20 @@
 name:          "MEMOIR.md"
 description:   "專案開發回憶錄與技術決策記錄"
 created_date:  "2026/06/18 10:00:00"
-modified_date: "2026/08/06 11:17:00"
-project_version: "1.5.0"
-document_version: "1.0.1"
+modified_date: "2026/08/06 13:45:00"
+project_version: "1.5.1"
+document_version: "1.0.2"
 agent_sign: ['human/name', 'opencode/current_agent']
 ---
 # 專案回憶錄 (MEMOIR)
 
 ## 技術決策記錄
+
+### 2026-08-06（二）：殘餘連線失敗根因 = `ensure_connected` poll 競態
+- **原因**：esp-miao v0.10.0（commit `436d4ec`，LLM 移入 executor）後重跑矩陣，連線成功率從 v1 的 43–69% 升到 84–87%，但仍有 78/660（12%）session 失敗。交叉比對 client/server 時間軸：失敗 trial 的連線在 server 端已達「Device connected」（accept 成功）卻無 TimeSync 送出。
+- **做法**：比對失敗時刻的 server connect/disconnect 序列，確認 78 筆 server `ConnectionClosedError` 與 78 筆 client session 失敗數量完全吻合（後果非成因）；再檢視 `ensure_connected()` 發現 `start()` 後第一次 `getReadyState()` 可能仍是 IXWebSocket 初始 `Closed`，`if (st == Closed) break` 讓 poll 立即跳出 → 誤印「Connect timeout」→ `stop()` abort 半開握手。
+- **結果**：刪除 poll 的 `Closed` 即時中斷（1 行）。完整矩陣 660 trials 串流 100%、0 失敗、server 0 例外、誤導 timeout log 全消失。**教訓：非同步庫的初始 ready state 不代表連線失敗，poll 必須等 callback 或 deadline。**
+- 附：log 中 99% trial 的「Connect timeout after 3000 ms」是此競態的誤導訊息，實際毫秒內即中斷。
 
 ### 2026-08-06: Debug replay 矩陣實測 + 持久連線 + MAE+ZCR VAD
 - **原因**：ESP32 端在 RPi4 上「連線不穩」的投訴無法在本機複現，需要一個不需要麥克風的已知答案重放管道，才能離線量化喚醒門檻與串流完整性。

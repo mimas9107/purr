@@ -2,9 +2,9 @@
 name:          "SPEC.md"
 description:   "專案規格定義文件"
 created_date:  "2026/06/18 10:00:00"
-modified_date: "2026/08/06 11:17:00"
-project_version: "1.5.0"
-document_version: "1.0.1"
+modified_date: "2026/08/06 13:45:00"
+project_version: "1.5.1"
+document_version: "1.0.2"
 agent_sign: ['human/name', 'opencode/current_agent']
 ---
 # 專案規格 (SPEC)
@@ -40,6 +40,6 @@ agent_sign: ['human/name', 'opencode/current_agent']
 
 ## 6. WebSocket 客戶端
 - 單一持久連線，5 秒 ping keep-alive；斷線於下次 session 自動重連（`ws_session_begin`）
-- 連線等待有界：3 秒（`CONNECT_TIMEOUT_MS`），失敗非致命
+- 連線等待有界：3 秒（`CONNECT_TIMEOUT_MS`），poll 真正等待至 `Open` 或 deadline，不因起始 `Closed` 即時中斷（1.5.1）
 - 伺服器回應非同步消費（I/O 執行緒 log），capture loop 永不阻塞
 - API：`ws_client_init(url, device_id)` / `ws_session_begin(confidence, total_samples)` / `ws_session_send_audio` / `ws_session_end(early_end)` / `ws_session_abort` / `ws_client_is_connected` / `ws_client_cleanup`

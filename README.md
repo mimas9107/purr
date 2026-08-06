@@ -2,9 +2,9 @@
 name:          "README.md"
 description:   "ESP-MIAO 筆電語音客戶端專案說明"
 created_date:  "2026/03/18 12:00:00"
-modified_date: "2026/08/06 11:17:00"
-project_version: "1.5.0"
-document_version: "1.0.1"
+modified_date: "2026/08/06 13:45:00"
+project_version: "1.5.1"
+document_version: "1.0.2"
 agent_sign: ['human/name', 'opencode/current_agent']
 ---
 # ESP-MIAO 筆電語音客戶端: purr (取貓滿足的呼嚕叫聲)
@@ -158,6 +158,7 @@ THRESHOLDS="0.5 0.6 0.7 0.8" REPEATS=3 SLEEP_BETWEEN=3 ./run_replay_matrix.sh
 > **註**：自 1.3.0 起採用 `IXWebSocket`，不再需要應用層設定分塊傳輸，故移除了 `--chunk-size` 和 `--ws-wait` 設定。
 > **註**：自 1.4.0 起改為串流模式，並對齊 esp-miao v0.9.0 的 `audio_end` 早結束協議。
 > **註**：自 1.5.0 起改為持久連線，串流 VAD 升級為 MAE+ZCR 並對齊 ESP32 幀粒度。
+> **註**：自 1.5.1 起 `ensure_connected()` 不再因起始 `Closed` 即時中斷 poll，真正等待至 Open 或 3 秒 deadline，連線失敗率歸零（詳見 `docs/2026-08-06-ws-connect-fix-report.md`）。
 
 ## VAD 實作历程
 
@@ -189,8 +190,8 @@ THRESHOLDS="0.5 0.6 0.7 0.8" REPEATS=3 SLEEP_BETWEEN=3 ./run_replay_matrix.sh
 - **解決**：1.3.0 完全重寫底層，每次發送會創建獨立 WebSocket instance，不再有狀態污染影響。
 
 ### 喚醒偵測正常但串流連線失敗（`Failed reading HTTP status line` / connect timeout）
-- **原因（經 1.5.0 重放矩陣確認）**：伺服器 async WS handler 內同步呼叫 `ollama.generate`（esp-miao `intent.py:118`），阻塞 uvicorn 事件迴圈 2–8 秒，期間無法 accept 新連線；連線一經建立，傳輸即 100% 完整。
-- **解決**：本客戶端 1.5.0 已改為持久連線 + 有界等待，斷線自動重連；伺服器端需將 LLM 呼叫移出事件迴圈（丟入 executor），方根治。
+- **原因**：1.5.0 矩陣確認伺服器 async WS handler 同步呼叫 `ollama.generate`（esp-miao `intent.py:118`）阻塞事件迴圈；esp-miao **v0.10.0（commit `436d4ec`）已將 LLM 移入 executor 根治**。殘餘連線失敗為客戶端 `ensure_connected()` poll 讀到起始 `Closed` 即時中斷所致（1.5.1 修復）。
+- **解決**：本客戶端 1.5.1 修正 poll 等待邏輯後，完整矩陣 660 trials 連線失敗率歸零（串流 100%）。
 
 ### 伺服器未收到完整音訊
 - 檢查防火牆：`sudo ufw allow 8000/tcp`
